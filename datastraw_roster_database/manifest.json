@@ -1,0 +1,33 @@
+{
+  "dataset_name": "DataStraw Smart Roster Synthetic Dataset",
+  "sample_month": "2026-12",
+  "synthetic": true,
+  "counts": {
+    "employees": 30,
+    "pods": 4,
+    "brands": 20,
+    "processes": 4,
+    "employee_qualifications": 92,
+    "employee_assignments": 116,
+    "process_working_rules": 80,
+    "coverage_requirements": 80,
+    "weekly_off_policies": 30,
+    "employee_preferences": 30,
+    "public_holidays": 3,
+    "leave_requests": 3,
+    "comp_offs": 1,
+    "employee_availability": 2,
+    "shifts": 3,
+    "employee_capacity": 30,
+    "roster_test_scenarios": 4
+  },
+  "business_assumptions": {
+    "weekly_offs_per_week": 1,
+    "weekly_off_policy": "flexible",
+    "multiple_processes_per_day": true,
+    "daily_capacity_hours": 8,
+    "weekly_capacity_hours": 48,
+    "pending_leave_blocks_work": false,
+    "holiday_policy": "configured per brand-process"
+  }
+}

@@ -1,0 +1,48 @@
+# Environment & secrets
+.env
+.env.*
+*.env
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node / Frontend build
+node_modules/
+frontend/dist/
+dist/
+dist-ssr/
+*.tsbuildinfo
+*.local
+
+# Database backups & migration dumps
+*.dump
+datastraw_roster_backup_*.sql
+*.bak
+
+# Temporary / test screenshots
+/test_*.png
+
+# IDE & OS
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
