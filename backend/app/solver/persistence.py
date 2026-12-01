@@ -58,6 +58,8 @@ def _build_run_notes_json(
     pre_solver_result: Optional[PreSolverValidationResult],
     model_config: Optional[Any] = None,
     prior_context: Optional[Dict[str, Any]] = None,
+    solver_engine: Optional[str] = None,
+    extra_notes: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Serialize validation status, publishability metadata, ledgers, and pending replacements."""
     payload = {
@@ -90,10 +92,19 @@ def _build_run_notes_json(
             for emp_id, l in mapped.weekly_off_ledgers.items()
         },
     }
+    if solver_engine is not None:
+        payload["solver_engine"] = solver_engine
     if model_config is not None:
         payload["model_config"] = asdict(model_config)
     if prior_context:
         payload["prior_month_context"] = serialize_prior_month_context(prior_context)
+    if extra_notes:
+        conflicting_keys = sorted(k for k in extra_notes.keys() if k in payload)
+        if conflicting_keys:
+            raise ValueError(
+                f"extra_notes cannot overwrite core run metadata key(s): {conflicting_keys}"
+            )
+        payload.update(extra_notes)
     return json.dumps(payload, default=_json_default)
 
 
@@ -117,6 +128,8 @@ def persist_mapped_roster_run(
     pre_solver_result: Optional[PreSolverValidationResult] = None,
     model_config: Optional[Any] = None,
     prior_context: Optional[Dict[str, Any]] = None,
+    solver_engine: Optional[str] = None,
+    extra_notes: Optional[Dict[str, Any]] = None,
 ) -> RosterRun:
     """Persist a complete mapped roster generation attempt atomically in one DB transaction."""
     resolved_name = (
@@ -153,6 +166,8 @@ def persist_mapped_roster_run(
                 pre_solver_result,
                 model_config=model_config,
                 prior_context=prior_context,
+                solver_engine=solver_engine,
+                extra_notes=extra_notes,
             ),
         )
         db.add(run_row)
@@ -281,6 +296,8 @@ def persist_mapped_roster_run(
                 pre_solver_result,
                 model_config=model_config,
                 prior_context=prior_context,
+                solver_engine=solver_engine,
+                extra_notes=extra_notes,
             )
 
         db.commit()
@@ -304,6 +321,7 @@ def persist_pre_solver_failed_run(
     known_employee_ids: Optional[set[str]] = None,
     known_brand_ids: Optional[set[str]] = None,
     known_process_ids: Optional[set[str]] = None,
+    solver_engine: Optional[str] = None,
 ) -> RosterRun:
     """Persist a pre-solver blocked generation attempt atomically with status='FAILED'."""
     resolved_name = (
@@ -323,6 +341,8 @@ def persist_pre_solver_failed_run(
         "blocking_error_count": len(validation_result.blocking_errors),
         "warning_count": len(validation_result.warnings),
     }
+    if solver_engine is not None:
+        notes_payload["solver_engine"] = solver_engine
 
     try:
         run_row = RosterRun(

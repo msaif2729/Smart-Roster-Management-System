@@ -1,9 +1,9 @@
 """Simplified V2 OR-Tools CP-SAT Roster Solver Package.
 
 Isolated from V1 (``app.solver``) so V1 remains completely intact as a rollback
-path. Currently implements Step 1 (Data Loading & Pre-Validation), Step 2
-(Single-Model CP-SAT Solver & Deterministic Diagnostics), and Step 3
-(Independent V2 Validator).
+path. Currently implements Steps 1–4 (Data Loading & Pre-Validation,
+Single-Model CP-SAT Solver & Diagnostics, Independent Validator, and Result
+Mapping & Persistence Integration).
 """
 
 from app.solver_v2.cp_solver import (
@@ -45,6 +45,13 @@ from app.solver_v2.diagnostics import (
     DeterministicConflict,
     analyze_infeasibility_deterministically,
 )
+from app.solver_v2.mapper import map_v2_roster_result
+from app.solver_v2.orchestrator import (
+    V2InvalidRosterPersistenceError,
+    generate_v2_roster_workflow,
+    persist_v2_mapped_roster_run,
+    validate_v2_persistable,
+)
 from app.solver_v2.pre_validator import (
     PreSolverValidationResult,
     ValidationIssue,
@@ -76,6 +83,7 @@ __all__ = [
     "PublicHolidayData",
     "SchedulingDefaultsData",
     "ShiftData",
+    "V2InvalidRosterPersistenceError",
     "V2PreSolverValidationError",
     "V2PreferenceOutcome",
     "V2SchedulingInputData",
@@ -90,8 +98,12 @@ __all__ = [
     "build_v2_cp_model",
     "calculate_rest_hours_between_shifts",
     "calculate_shift_durations",
+    "generate_v2_roster_workflow",
     "load_v2_scheduling_data",
+    "map_v2_roster_result",
+    "persist_v2_mapped_roster_run",
     "solve_v2_roster",
+    "validate_v2_persistable",
     "validate_v2_roster_solution",
     "validate_v2_scheduling_data",
 ]
