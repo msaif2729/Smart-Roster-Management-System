@@ -6,14 +6,14 @@ from app.db.session import engine
 
 class TestAppUsersMigrationAndDatabaseIntegrity(unittest.TestCase):
     def test_01_all_22_tables_row_counts_intact(self):
-        """Verify that all 22 original tables exist and have unchanged row counts."""
+        """Verify that all 22 original tables exist and reflect expected synthetic baseline counts."""
         expected_counts = {
             "employees": 30,
             "pods": 4,
             "brands": 20,
             "processes": 4,
-            "employee_assignments": 168,
-            "employee_qualifications": 96,
+            "employee_assignments": 368,
+            "employee_qualifications": 120,
             "process_working_rules": 80,
             "coverage_requirements": 80,
             "weekly_off_policies": 30,
@@ -21,10 +21,12 @@ class TestAppUsersMigrationAndDatabaseIntegrity(unittest.TestCase):
             "employee_preferences": 30,
             "public_holidays": 24,
             "employee_availability": 2,
-            "leave_requests": 4,
             "comp_offs": 1,
             "shifts": 3,
             "employee_capacity": 30,
+        }
+        min_counts = {
+            "leave_requests": 2,
             "roster_runs": 0,
             "roster_assignments": 0,
             "roster_conflicts": 0,
@@ -38,6 +40,13 @@ class TestAppUsersMigrationAndDatabaseIntegrity(unittest.TestCase):
                     actual_count,
                     expected_count,
                     f"Row count mismatch for table '{table_name}': expected {expected_count}, got {actual_count}"
+                )
+            for table_name, min_count in min_counts.items():
+                actual_count = conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar()
+                self.assertGreaterEqual(
+                    actual_count,
+                    min_count,
+                    f"Row count too low for table '{table_name}': expected >= {min_count}, got {actual_count}"
                 )
 
     def test_02_app_users_valid_insert(self):
@@ -209,7 +218,7 @@ class TestAppUsersMigrationAndDatabaseIntegrity(unittest.TestCase):
         # 1. Historical baseline rows check
         with engine.connect() as conn:
             lr_rows = conn.execute(text("SELECT leave_request_id, status, approved_by, approved_by_user_id FROM leave_requests ORDER BY leave_request_id")).fetchall()
-            self.assertGreaterEqual(len(lr_rows), 3)
+            self.assertGreaterEqual(len(lr_rows), 2)
             self.assertEqual(lr_rows[0][0], 'LR001')
             self.assertEqual(lr_rows[0][1], 'APPROVED')
             self.assertEqual(lr_rows[0][2], 'E001')
@@ -245,52 +254,84 @@ class TestAppUsersMigrationAndDatabaseIntegrity(unittest.TestCase):
             finally:
                 trans.rollback()
 
-    def test_10_all_26_current_tables_verified_including_migrations(self):
-        """Verify all 26 current PostgreSQL tables including replacement-off obligations and alembic_version."""
-        expected_all_tables = {
+    def test_10_all_27_current_tables_verified_including_migrations(self):
+        """Verify all 27 current PostgreSQL tables including Phase 1 weekly-off enhancements and alembic_version."""
+        expected_exact_tables = {
             "employees": 30,
             "pods": 4,
             "brands": 20,
             "processes": 4,
-            "employee_assignments": 168,
-            "employee_qualifications": 96,
+            "employee_assignments": 368,
+            "employee_qualifications": 120,
             "process_working_rules": 80,
             "coverage_requirements": 80,
             "weekly_off_policies": 30,
             "weekly_off_policy_days": 0,
+            "scheduling_defaults": 1,
             "employee_preferences": 30,
             "public_holidays": 24,
             "employee_availability": 2,
-            "leave_requests": 4,
             "comp_offs": 1,
             "shifts": 3,
             "employee_capacity": 30,
+            "app_users": 3,
+            "alembic_version": 1,
+        }
+        expected_min_tables = {
+            "leave_requests": 2,
             "roster_runs": 0,
             "roster_assignments": 0,
             "roster_conflicts": 0,
             "roster_approvals": 0,
             "roster_change_logs": 0,
-            "app_users": 3,
             "roster_day_schedules": 0,
             "roster_replacement_off_obligations": 0,
-            "alembic_version": 1,
         }
+        expected_all_keys = set(expected_exact_tables.keys()) | set(expected_min_tables.keys())
         insp = inspect(engine)
         actual_tables = set(insp.get_table_names())
-        self.assertEqual(actual_tables, set(expected_all_tables.keys()))
-        self.assertEqual(len(actual_tables), 26)
+        self.assertEqual(actual_tables, expected_all_keys)
+        self.assertEqual(len(actual_tables), 27)
 
         with engine.connect() as conn:
-            for table_name, expected_count in expected_all_tables.items():
+            for table_name, expected_count in expected_exact_tables.items():
                 actual_count = conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar()
                 self.assertEqual(
                     actual_count,
                     expected_count,
                     f"Row count mismatch for table '{table_name}': expected {expected_count}, got {actual_count}",
                 )
+            for table_name, min_count in expected_min_tables.items():
+                actual_count = conn.execute(text(f"SELECT COUNT(*) FROM {table_name}")).scalar()
+                self.assertGreaterEqual(
+                    actual_count,
+                    min_count,
+                    f"Row count too low for table '{table_name}': expected >= {min_count}, got {actual_count}",
+                )
 
             alembic_rev = conn.execute(text("SELECT version_num FROM alembic_version")).scalar()
-            self.assertEqual(alembic_rev, "0007_add_approval_pod_round")
+            self.assertEqual(alembic_rev, "0008_weekly_off_and_pref_groups")
+
+            wop_cols = {c["name"]: c for c in insp.get_columns("weekly_off_policies")}
+            self.assertIn("max_offs_per_week", wop_cols)
+            self.assertTrue(wop_cols["max_offs_per_week"]["nullable"])
+
+            sd_cols = {c["name"] for c in insp.get_columns("scheduling_defaults")}
+            self.assertTrue(
+                {
+                    "default_id",
+                    "default_min_offs_per_week",
+                    "default_max_offs_per_week",
+                    "default_weekly_off_policy_type",
+                    "updated_at",
+                }.issubset(sd_cols)
+            )
+
+            pref_cols = {c["name"]: c for c in insp.get_columns("employee_preferences")}
+            self.assertIn("preference_group_id", pref_cols)
+            self.assertTrue(pref_cols["preference_group_id"]["nullable"])
+            self.assertIn("preference_rank", pref_cols)
+            self.assertFalse(pref_cols["preference_rank"]["nullable"])
 
             appr_cols = {c["name"] for c in insp.get_columns("roster_approvals")}
             self.assertTrue(

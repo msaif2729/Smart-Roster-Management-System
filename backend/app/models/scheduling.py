@@ -44,12 +44,23 @@ class CoverageRequirement(Base):
     process = relationship("Process", back_populates="coverage_requirements")
 
 
+class SchedulingDefault(Base):
+    __tablename__ = "scheduling_defaults"
+
+    default_id = Column(SmallInteger, primary_key=True, default=1)
+    default_min_offs_per_week = Column(SmallInteger, nullable=False, default=1)
+    default_max_offs_per_week = Column(SmallInteger, nullable=False, default=2)
+    default_weekly_off_policy_type = Column(String(20), nullable=False, default="FLEXIBLE")
+    updated_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now())
+
+
 class WeeklyOffPolicy(Base):
     __tablename__ = "weekly_off_policies"
 
     weekly_off_policy_id = Column(String(20), primary_key=True)
     employee_id = Column(String(20), ForeignKey("employees.employee_id", ondelete="CASCADE"), nullable=False)
     offs_per_week = Column(SmallInteger, nullable=False, default=1)
+    max_offs_per_week = Column(SmallInteger, nullable=True)
     policy_type = Column(String(20), nullable=False, default="FLEXIBLE")
     effective_from = Column(Date, nullable=False)
     effective_to = Column(Date, nullable=True)
@@ -92,6 +103,8 @@ class EmployeePreference(Base):
     weekday = Column(SmallInteger, nullable=True)  # 0=Monday, ..., 6=Sunday
     specific_date = Column(Date, nullable=True)
     preferred_shift_id = Column(String(20), ForeignKey("shifts.shift_id", ondelete="SET NULL"), nullable=True)
+    preference_group_id = Column(String(30), nullable=True)
+    preference_rank = Column(SmallInteger, nullable=False, default=1)
     weight = Column(SmallInteger, nullable=False, default=5)
     is_active = Column(Boolean, nullable=False, default=True)
 

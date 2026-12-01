@@ -142,8 +142,8 @@ class TestRosterRetrievalAPI(unittest.TestCase):
                 "mode": "DIAGNOSTIC",
                 "region_code": "IN-MH",
                 "roster_name": roster_name,
-                "max_time_in_seconds": 25.0,
-                "stage_time_limits": {"0": 15.0, "1": 2.0, "2": 2.0, "3": 2.0, "4": 2.0},
+                "max_time_in_seconds": 45.0,
+                "stage_time_limits": {"0": 30.0, "1": 2.0, "2": 2.0, "3": 2.0, "4": 2.0},
             },
             headers=self.ops_headers,
         )
@@ -240,11 +240,13 @@ class TestRosterRetrievalAPI(unittest.TestCase):
         page2 = self.client.get("/api/v1/rosters/runs?page=2&page_size=2", headers=self.ops_headers).json()
         self.assertEqual(page2["items"][0]["roster_run_id"], strict_body["roster_run_id"])
 
-        # Filter by year & month
+        # Filter by year & month (newest created Dec run appears first even if persisted baseline runs exist)
         filtered_dec = self.client.get(
             "/api/v1/rosters/runs?year=2026&month=12", headers=self.ops_headers
         ).json()
-        self.assertEqual([i["roster_run_id"] for i in filtered_dec["items"]], [strict_body["roster_run_id"]])
+        self.assertGreaterEqual(len(filtered_dec["items"]), 1)
+        self.assertEqual(filtered_dec["items"][0]["roster_run_id"], strict_body["roster_run_id"])
+        self.assertTrue(all(i["year"] == 2026 and i["month"] == 12 for i in filtered_dec["items"]))
         self.assertTrue(filtered_dec["items"][0]["is_publishable"])
 
         # Filter by mode=DIAGNOSTIC

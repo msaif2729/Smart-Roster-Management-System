@@ -191,28 +191,67 @@ class TestRosterPersistence(unittest.TestCase):
         self.assertEqual(comp_offs_after, comp_offs_before)
 
     def test_02_infeasible_diagnostic_and_failed_runs_persisted_cleanly(self):
-        """INFEASIBLE STRICT, DIAGNOSTIC shortages, pre-solver FAILED, and post-solve FAILED runs all persist cleanly."""
-        # 1. Live DB STRICT -> INFEASIBLE
-        r_inf = self.client.post(
-            "/api/v1/rosters/generate",
-            json={"year": 2026, "month": 12, "mode": "STRICT", "max_time_in_seconds": 10.0},
-            headers=self.ops_headers,
-        )
-        self.assertEqual(r_inf.status_code, 200)
-        b_inf = r_inf.json()
-        self._created_run_ids.append(b_inf["roster_run_id"])
-        row_inf = self.db.get(RosterRun, b_inf["roster_run_id"])
-        self.assertEqual(row_inf.status, "INFEASIBLE")
-        self.assertEqual(row_inf.solver_status, "INFEASIBLE")
-        self.assertIsNone(row_inf.published_at)
-        self.assertFalse(json.loads(row_inf.notes)["is_publishable"])
-        self.assertEqual(
-            self.db.query(RosterDaySchedule).filter(RosterDaySchedule.roster_run_id == row_inf.roster_run_id).count(),
-            0,
-        )
+        """INFEASIBLE STRICT, DIAGNOSTIC shortages, pre-solver FAILED, and live DB DIAGNOSTIC runs persist cleanly."""
+        short_fixture = _build_persist_strict_fixture()
+        short_fixture.coverage_requirements[("B001", "P001")][0].minimum_staff = 2
+        short_fixture.coverage_requirements[("B001", "P001")][0].maximum_staff = 2
+        for d in short_fixture.dates:
+            if ("B001", "P001") in short_fixture.operating_processes.get(d, set()):
+                short_fixture.daily_coverage[("B001", "P001", d)] = (2, 2, 3.0)
 
-        # 2. Live DB DIAGNOSTIC -> FEASIBLE/OPTIMAL with persisted shortages & schedules, never publishable
-        r_diag = self.client.post(
+        with patch("app.solver.orchestrator.load_scheduling_data", return_value=short_fixture), patch(
+            "app.solver.orchestrator._load_active_employee_qualifications",
+            return_value={"E001": {"P001"}},
+        ):
+            # 1. Understaffed STRICT -> INFEASIBLE persisted cleanly
+            r_inf = self.client.post(
+                "/api/v1/rosters/generate",
+                json={"year": 2026, "month": 12, "mode": "STRICT", "max_time_in_seconds": 10.0},
+                headers=self.ops_headers,
+            )
+            self.assertEqual(r_inf.status_code, 200)
+            b_inf = r_inf.json()
+            self._created_run_ids.append(b_inf["roster_run_id"])
+            row_inf = self.db.get(RosterRun, b_inf["roster_run_id"])
+            self.assertEqual(row_inf.status, "INFEASIBLE")
+            self.assertEqual(row_inf.solver_status, "INFEASIBLE")
+            self.assertIsNone(row_inf.published_at)
+            self.assertFalse(json.loads(row_inf.notes)["is_publishable"])
+            self.assertEqual(
+                self.db.query(RosterDaySchedule).filter(RosterDaySchedule.roster_run_id == row_inf.roster_run_id).count(),
+                0,
+            )
+
+            # 2. Understaffed DIAGNOSTIC -> FEASIBLE/OPTIMAL with persisted shortages & schedules, never publishable
+            r_diag = self.client.post(
+                "/api/v1/rosters/generate",
+                json={"year": 2026, "month": 12, "mode": "DIAGNOSTIC", "max_time_in_seconds": 10.0},
+                headers=self.ops_headers,
+            )
+            self.assertEqual(r_diag.status_code, 200)
+            b_diag = r_diag.json()
+            self._created_run_ids.append(b_diag["roster_run_id"])
+            row_diag = self.db.get(RosterRun, b_diag["roster_run_id"])
+            self.assertEqual(row_diag.mode, "DIAGNOSTIC")
+            self.assertIn(row_diag.status, ("OPTIMAL", "FEASIBLE"))
+            self.assertIsNone(row_diag.published_at)
+            self.assertFalse(json.loads(row_diag.notes)["is_publishable"])
+            self.assertEqual(
+                self.db.query(RosterDaySchedule).filter(RosterDaySchedule.roster_run_id == row_diag.roster_run_id).count(),
+                31,
+            )
+            shortage_rows = (
+                self.db.query(RosterConflict)
+                .filter(
+                    RosterConflict.roster_run_id == row_diag.roster_run_id,
+                    RosterConflict.conflict_code == "COVERAGE_SHORTAGE_HEADCOUNT",
+                )
+                .all()
+            )
+            self.assertGreater(len(shortage_rows), 0)
+
+        # 2b. Live DB DIAGNOSTIC -> FEASIBLE/OPTIMAL 930 day schedules, zero shortages, never publishable
+        r_live_diag = self.client.post(
             "/api/v1/rosters/generate",
             json={
                 "year": 2026,
@@ -223,27 +262,15 @@ class TestRosterPersistence(unittest.TestCase):
             },
             headers=self.ops_headers,
         )
-        self.assertEqual(r_diag.status_code, 200)
-        b_diag = r_diag.json()
-        self._created_run_ids.append(b_diag["roster_run_id"])
-        row_diag = self.db.get(RosterRun, b_diag["roster_run_id"])
-        self.assertEqual(row_diag.mode, "DIAGNOSTIC")
-        self.assertIn(row_diag.status, ("OPTIMAL", "FEASIBLE"))
-        self.assertIsNone(row_diag.published_at)
-        self.assertFalse(json.loads(row_diag.notes)["is_publishable"])
+        self.assertEqual(r_live_diag.status_code, 200)
+        b_live_diag = r_live_diag.json()
+        self._created_run_ids.append(b_live_diag["roster_run_id"])
+        row_live_diag = self.db.get(RosterRun, b_live_diag["roster_run_id"])
+        self.assertFalse(json.loads(row_live_diag.notes)["is_publishable"])
         self.assertEqual(
-            self.db.query(RosterDaySchedule).filter(RosterDaySchedule.roster_run_id == row_diag.roster_run_id).count(),
+            self.db.query(RosterDaySchedule).filter(RosterDaySchedule.roster_run_id == row_live_diag.roster_run_id).count(),
             30 * 31,
         )
-        shortage_rows = (
-            self.db.query(RosterConflict)
-            .filter(
-                RosterConflict.roster_run_id == row_diag.roster_run_id,
-                RosterConflict.conflict_code == "COVERAGE_SHORTAGE_HEADCOUNT",
-            )
-            .all()
-        )
-        self.assertGreater(len(shortage_rows), 0)
 
         # 3. Pre-solver blocked attempt -> 422 + persisted FAILED run + conflict rows
         bad_fixture = _build_persist_strict_fixture()

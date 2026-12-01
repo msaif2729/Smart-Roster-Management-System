@@ -341,17 +341,47 @@ class TestIndependentValidator(unittest.TestCase):
         self.assertEqual(val_diag_ok.validation_status, "PASSED_WITH_WARNINGS")
         self.assertIn("DIAGNOSTIC_MODE_NOT_PUBLISHABLE", val_diag_ok.warning_codes)
 
-        # Case B: Live PostgreSQL Dec 2026 -> STRICT INFEASIBLE + DIAGNOSTIC shortages fail independent publishability
+        # Case B: Understaffed fixture -> STRICT INFEASIBLE + DIAGNOSTIC shortages fail independent publishability
+        data_short = _build_strict_feasible_dec2026()
+        data_short.coverage_requirements[("B001", "P001")][0].minimum_staff = 2
+        data_short.coverage_requirements[("B001", "P001")][0].maximum_staff = 2
+        for d_op in data_short.dates:
+            if ("B001", "P001") in data_short.operating_processes.get(d_op, set()):
+                data_short.daily_coverage[("B001", "P001", d_op)] = (2, 2, 3.0)
+
+        strict_fail = solve_roster_model(build_roster_model(data_short, ModelConfig(mode="STRICT")))
+        val_strict_fail = validate_roster_solution(data_short, strict_fail, ModelConfig(mode="STRICT"))
+        self.assertFalse(val_strict_fail.is_valid)
+        self.assertFalse(val_strict_fail.is_publishable)
+        self.assertIn("NO_VALID_ROSTER_SOLUTION", val_strict_fail.error_codes)
+
+        diag_short_solve = solve_roster_model(
+            build_roster_model(data_short, ModelConfig(mode="DIAGNOSTIC")),
+            SolverExecutionConfig(max_time_in_seconds=10.0),
+        )
+        val_diag_short = validate_roster_solution(data_short, diag_short_solve, ModelConfig(mode="DIAGNOSTIC"))
+        self.assertFalse(val_diag_short.is_valid)
+        self.assertFalse(val_diag_short.is_publishable)
+        self.assertIn("COVERAGE_UNDERSTAFFED", val_diag_short.error_codes)
+        self.assertNotIn("DIAGNOSTIC_SHORTAGE_MISMATCH", val_diag_short.error_codes)
+        self.assertIn("DIAGNOSTIC_MODE_NOT_PUBLISHABLE", val_diag_short.warning_codes)
+
+        # Case C: Live PostgreSQL Dec 2026 -> STRICT passes valid/publishable; DIAGNOSTIC stays non-publishable
         engine = create_engine(settings.DATABASE_URL)
         with Session(engine) as session:
             db_data = load_scheduling_data(session, 2026, 12)
         engine.dispose()
 
-        strict_fail = solve_roster_model(build_roster_model(db_data, ModelConfig(mode="STRICT")))
-        val_strict_fail = validate_roster_solution(db_data, strict_fail, ModelConfig(mode="STRICT"))
-        self.assertFalse(val_strict_fail.is_valid)
-        self.assertFalse(val_strict_fail.is_publishable)
-        self.assertIn("NO_VALID_ROSTER_SOLUTION", val_strict_fail.error_codes)
+        strict_db_solve = solve_roster_model(
+            build_roster_model(db_data, ModelConfig(mode="STRICT", max_brands_per_employee_per_day=2)),
+            SolverExecutionConfig(max_time_in_seconds=25.0, stage_time_limits={1: 10.0, 2: 10.0, 3: 3.0, 4: 2.0}, num_workers=8),
+        )
+        val_strict_db = validate_roster_solution(
+            db_data, strict_db_solve, ModelConfig(mode="STRICT", max_brands_per_employee_per_day=2)
+        )
+        self.assertTrue(val_strict_db.is_valid)
+        self.assertTrue(val_strict_db.is_publishable)
+        self.assertEqual(val_strict_db.error_count, 0)
 
         diag_db_solve = solve_roster_model(
             build_roster_model(db_data, ModelConfig(mode="DIAGNOSTIC")),
@@ -362,10 +392,8 @@ class TestIndependentValidator(unittest.TestCase):
             ),
         )
         val_diag_db = validate_roster_solution(db_data, diag_db_solve, ModelConfig(mode="DIAGNOSTIC"))
-        self.assertFalse(val_diag_db.is_valid)
+        self.assertTrue(val_diag_db.is_valid)
         self.assertFalse(val_diag_db.is_publishable)
-        self.assertIn("COVERAGE_UNDERSTAFFED", val_diag_db.error_codes)
-        self.assertNotIn("DIAGNOSTIC_SHORTAGE_MISMATCH", val_diag_db.error_codes)
         self.assertIn("DIAGNOSTIC_MODE_NOT_PUBLISHABLE", val_diag_db.warning_codes)
 
     def test_05_month_boundary_carried_obligations_and_incomplete_history(self):

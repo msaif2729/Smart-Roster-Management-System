@@ -285,23 +285,52 @@ class TestResultMapper(unittest.TestCase):
         self.assertEqual(mapped_diag_ok.validation_status, "PASSED_WITH_WARNINGS")
         self.assertFalse(mapped_diag_ok.is_publishable)
 
-        # Live DB Dec 2026
+        # Understaffed fixture -> STRICT INFEASIBLE + DIAGNOSTIC shortages mapped without duplication
+        data_short = _build_strict_feasible_fixture()
+        data_short.coverage_requirements[("B001", "P001")][0].minimum_staff = 2
+        data_short.coverage_requirements[("B001", "P001")][0].maximum_staff = 2
+        for d in data_short.dates:
+            if ("B001", "P001") in data_short.operating_processes.get(d, set()):
+                data_short.daily_coverage[("B001", "P001", d)] = (2, 2, 3.0)
+
+        strict_cfg = ModelConfig(mode="STRICT")
+        infeas_solve = solve_roster_model(build_roster_model(data_short, strict_cfg))
+        infeas_val = validate_roster_solution(data_short, infeas_solve, strict_cfg)
+        mapped_infeas = map_roster_result(data_short, infeas_solve, infeas_val)
+        self.assertEqual(mapped_infeas.solver_status, "INFEASIBLE")
+        self.assertEqual(mapped_infeas.recommended_run_status, "INFEASIBLE")
+        self.assertFalse(mapped_infeas.is_publishable)
+        self.assertEqual(mapped_infeas.day_schedules, [])
+
+        short_diag_solve = solve_roster_model(
+            build_roster_model(data_short, diag_cfg),
+            SolverExecutionConfig(max_time_in_seconds=10.0),
+        )
+        short_diag_val = validate_roster_solution(data_short, short_diag_solve, diag_cfg)
+        mapped_short_diag = map_roster_result(data_short, short_diag_solve, short_diag_val)
+        self.assertFalse(mapped_short_diag.is_publishable)
+        self.assertEqual(len(mapped_short_diag.diagnostic_shortages), len(short_diag_solve.coverage_shortages))
+        self.assertGreater(mapped_short_diag.summary.total_shortage_headcount, 0)
+
+        # Live DB Dec 2026 -> STRICT FEASIBLE/publishable & DIAGNOSTIC zero-shortage non-publishable
         engine = create_engine(settings.DATABASE_URL)
         with Session(engine) as session:
             db_data = load_scheduling_data(session, 2026, 12)
         engine.dispose()
 
-        # STRICT -> INFEASIBLE
-        strict_cfg = ModelConfig(mode="STRICT")
-        strict_solve = solve_roster_model(build_roster_model(db_data, strict_cfg))
-        strict_val = validate_roster_solution(db_data, strict_solve, strict_cfg)
+        strict_db_cfg = ModelConfig(mode="STRICT", max_brands_per_employee_per_day=2)
+        strict_solve = solve_roster_model(
+            build_roster_model(db_data, strict_db_cfg),
+            SolverExecutionConfig(max_time_in_seconds=25.0, stage_time_limits={1: 10.0, 2: 10.0, 3: 3.0, 4: 2.0}, num_workers=8),
+        )
+        strict_val = validate_roster_solution(db_data, strict_solve, strict_db_cfg)
         mapped_strict = map_roster_result(db_data, strict_solve, strict_val)
-        self.assertEqual(mapped_strict.solver_status, "INFEASIBLE")
-        self.assertEqual(mapped_strict.recommended_run_status, "INFEASIBLE")
-        self.assertFalse(mapped_strict.is_publishable)
-        self.assertEqual(mapped_strict.day_schedules, [])
+        self.assertIn(mapped_strict.solver_status, ("OPTIMAL", "FEASIBLE"))
+        self.assertTrue(mapped_strict.is_valid)
+        self.assertTrue(mapped_strict.is_publishable)
+        self.assertEqual(mapped_strict.summary.total_day_schedules, 30 * 31)
+        self.assertEqual(len(mapped_strict.hard_constraint_errors), 0)
 
-        # DIAGNOSTIC -> FEASIBLE/OPTIMAL shortages mapped without duplication
         diag_solve = solve_roster_model(
             build_roster_model(db_data, diag_cfg),
             SolverExecutionConfig(
@@ -316,8 +345,8 @@ class TestResultMapper(unittest.TestCase):
         self.assertEqual(mapped_diag.solver_status, diag_solve.status)
         self.assertFalse(mapped_diag.is_publishable)
         self.assertEqual(mapped_diag.summary.total_day_schedules, 30 * 31)
-        self.assertEqual(len(mapped_diag.diagnostic_shortages), len(diag_solve.coverage_shortages))
-        self.assertGreater(mapped_diag.summary.total_shortage_headcount, 0)
+        self.assertEqual(len(mapped_diag.diagnostic_shortages), 0)
+        self.assertEqual(mapped_diag.summary.total_shortage_headcount, 0)
         self.assertEqual(len(mapped_diag.hard_constraint_errors), 0)
         self.assertIn("DIAGNOSTIC_MODE_NOT_PUBLISHABLE", {c.conflict_code for c in mapped_diag.warnings})
         self.assertTrue(all(len(c.conflict_code) <= MAX_CONFLICT_CODE_LENGTH for c in mapped_diag.conflicts))

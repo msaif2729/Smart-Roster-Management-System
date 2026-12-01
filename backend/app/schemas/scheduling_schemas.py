@@ -161,21 +161,68 @@ class HolidayCalendarCompletenessResponse(BaseModel):
 
 
 # ============================================================================
-# 4. WEEKLY-OFF POLICIES
+# 4. WEEKLY-OFF POLICIES & GLOBAL DEFAULTS
 # ============================================================================
+
+class SchedulingDefaultsBase(BaseModel):
+    default_min_offs_per_week: int = Field(default=1, ge=0, le=7)
+    default_max_offs_per_week: int = Field(default=2, ge=0, le=7)
+    default_weekly_off_policy_type: Literal["FLEXIBLE", "FIXED"] = "FLEXIBLE"
+
+    @model_validator(mode="after")
+    def validate_min_max_bounds(self):
+        if self.default_max_offs_per_week < self.default_min_offs_per_week:
+            raise ValueError(
+                f"default_max_offs_per_week ({self.default_max_offs_per_week}) cannot be less than "
+                f"default_min_offs_per_week ({self.default_min_offs_per_week})"
+            )
+        return self
+
+
+class SchedulingDefaultsUpdate(BaseModel):
+    default_min_offs_per_week: Optional[int] = Field(default=None, ge=0, le=7)
+    default_max_offs_per_week: Optional[int] = Field(default=None, ge=0, le=7)
+    default_weekly_off_policy_type: Optional[Literal["FLEXIBLE", "FIXED"]] = None
+
+    @model_validator(mode="after")
+    def validate_min_max_bounds(self):
+        if (
+            self.default_min_offs_per_week is not None
+            and self.default_max_offs_per_week is not None
+            and self.default_max_offs_per_week < self.default_min_offs_per_week
+        ):
+            raise ValueError(
+                f"default_max_offs_per_week ({self.default_max_offs_per_week}) cannot be less than "
+                f"default_min_offs_per_week ({self.default_min_offs_per_week})"
+            )
+        return self
+
+
+class SchedulingDefaultsResponse(SchedulingDefaultsBase):
+    default_id: int
+    updated_at: datetime
+
+    class Config:
+        from_attributes = True
+
 
 class WeeklyOffPolicyBase(BaseModel):
     employee_id: str = Field(..., max_length=20)
     offs_per_week: int = Field(default=1, ge=0, le=7)
+    max_offs_per_week: Optional[int] = Field(default=None, ge=0, le=7)
     policy_type: Literal["FIXED", "FLEXIBLE"] = "FLEXIBLE"
     effective_from: date
     effective_to: Optional[date] = None
     is_active: bool = True
 
     @model_validator(mode="after")
-    def validate_effective_dates(self):
+    def validate_effective_dates_and_bounds(self):
         if self.effective_to and self.effective_to < self.effective_from:
             raise ValueError("effective_to must be greater than or equal to effective_from")
+        if self.max_offs_per_week is not None and self.max_offs_per_week < self.offs_per_week:
+            raise ValueError(
+                f"max_offs_per_week ({self.max_offs_per_week}) must be >= offs_per_week ({self.offs_per_week})"
+            )
         return self
 
 
@@ -186,24 +233,60 @@ class WeeklyOffPolicyCreate(WeeklyOffPolicyBase):
     @classmethod
     def validate_fixed_weekdays(cls, v):
         if v:
+            if len(set(v)) != len(v):
+                raise ValueError("fixed_weekdays must not contain duplicate weekdays")
             for d in v:
                 if d < 0 or d > 6:
                     raise ValueError(f"Invalid weekday {d}: must be 0 (Monday) to 6 (Sunday)")
         return v
 
+    @model_validator(mode="after")
+    def validate_policy_type_days(self):
+        days = self.fixed_weekdays or []
+        if self.policy_type == "FIXED":
+            if len(days) == 0:
+                raise ValueError("FIXED weekly-off policy requires at least one fixed_weekday")
+            if len(days) != self.offs_per_week:
+                raise ValueError(
+                    f"FIXED weekly-off policy requires len(fixed_weekdays) ({len(days)}) == offs_per_week ({self.offs_per_week})"
+                )
+        elif self.policy_type == "FLEXIBLE" and len(days) > 0:
+            raise ValueError("FLEXIBLE weekly-off policy cannot define fixed_weekdays")
+        return self
+
 
 class WeeklyOffPolicyUpdate(BaseModel):
     offs_per_week: Optional[int] = Field(default=None, ge=0, le=7)
+    max_offs_per_week: Optional[int] = Field(default=None, ge=0, le=7)
     policy_type: Optional[Literal["FIXED", "FLEXIBLE"]] = None
     fixed_weekdays: Optional[List[int]] = None
     effective_from: Optional[date] = None
     effective_to: Optional[date] = None
     is_active: Optional[bool] = None
 
+    @field_validator("fixed_weekdays")
+    @classmethod
+    def validate_fixed_weekdays(cls, v):
+        if v:
+            if len(set(v)) != len(v):
+                raise ValueError("fixed_weekdays must not contain duplicate weekdays")
+            for d in v:
+                if d < 0 or d > 6:
+                    raise ValueError(f"Invalid weekday {d}: must be 0 (Monday) to 6 (Sunday)")
+        return v
+
     @model_validator(mode="after")
-    def validate_effective_dates(self):
+    def validate_effective_dates_and_bounds(self):
         if self.effective_from and self.effective_to and self.effective_to < self.effective_from:
             raise ValueError("effective_to must be greater than or equal to effective_from")
+        if (
+            self.max_offs_per_week is not None
+            and self.offs_per_week is not None
+            and self.max_offs_per_week < self.offs_per_week
+        ):
+            raise ValueError(
+                f"max_offs_per_week ({self.max_offs_per_week}) must be >= offs_per_week ({self.offs_per_week})"
+            )
         return self
 
 
@@ -216,6 +299,23 @@ class WeeklyOffPolicyResponse(WeeklyOffPolicyBase):
         from_attributes = True
 
 
+class EffectiveWeeklyOffPolicyResponse(BaseModel):
+    employee_id: str
+    employee_name: Optional[str] = None
+    as_of_date: date
+    source: Literal["EMPLOYEE_OVERRIDE", "GLOBAL_DEFAULT"]
+    weekly_off_policy_id: Optional[str] = None
+    policy_type: Literal["FIXED", "FLEXIBLE"]
+    min_offs_per_week: int
+    max_offs_per_week: Optional[int] = None
+    explicit_max_offs_per_week: Optional[int] = None
+    inherited_max_from_global: bool = False
+    fixed_weekdays: List[int] = []
+    effective_from: Optional[date] = None
+    effective_to: Optional[date] = None
+    is_active: bool = True
+
+
 # ============================================================================
 # 5. EMPLOYEE PREFERENCES
 # ============================================================================
@@ -226,13 +326,25 @@ class EmployeePreferenceBase(BaseModel):
     weekday: Optional[int] = Field(default=None, ge=0, le=6)
     specific_date: Optional[date] = None
     preferred_shift_id: Optional[str] = Field(default=None, max_length=20)
+    preference_group_id: Optional[str] = Field(default=None, max_length=30)
+    preference_rank: int = Field(default=1, ge=1, le=20)
     weight: int = Field(default=5, ge=1, le=100)
     is_active: bool = True
 
+    @field_validator("preference_group_id")
+    @classmethod
+    def normalize_group_id(cls, v):
+        if v is None:
+            return None
+        stripped = v.strip()
+        return stripped or None
+
     @model_validator(mode="after")
-    def validate_target(self):
+    def validate_target_and_rank(self):
         if self.weekday is None and self.specific_date is None and self.preferred_shift_id is None:
             raise ValueError("At least one target (weekday, specific_date, or preferred_shift_id) must be specified.")
+        if self.preference_rank > 1 and not self.preference_group_id:
+            raise ValueError("preference_rank > 1 requires a non-empty preference_group_id.")
         return self
 
 
@@ -245,8 +357,18 @@ class EmployeePreferenceUpdate(BaseModel):
     weekday: Optional[int] = Field(default=None, ge=0, le=6)
     specific_date: Optional[date] = None
     preferred_shift_id: Optional[str] = None
+    preference_group_id: Optional[str] = Field(default=None, max_length=30)
+    preference_rank: Optional[int] = Field(default=None, ge=1, le=20)
     weight: Optional[int] = Field(default=None, ge=1, le=100)
     is_active: Optional[bool] = None
+
+    @field_validator("preference_group_id")
+    @classmethod
+    def normalize_group_id(cls, v):
+        if v is None:
+            return None
+        stripped = v.strip()
+        return stripped or None
 
 
 class EmployeePreferenceResponse(EmployeePreferenceBase):

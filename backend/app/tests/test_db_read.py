@@ -27,8 +27,8 @@ class TestDatabaseConnectionAndMasterRead(unittest.TestCase):
         self.assertEqual(data["table_counts"]["pods"], 4)
         self.assertEqual(data["table_counts"]["brands"], 20)
         self.assertEqual(data["table_counts"]["processes"], 4)
-        self.assertEqual(data["table_counts"]["employee_assignments"], 168)
-        self.assertEqual(data["table_counts"]["employee_qualifications"], 96)
+        self.assertEqual(data["table_counts"]["employee_assignments"], 368)
+        self.assertEqual(data["table_counts"]["employee_qualifications"], 120)
 
     def test_all_22_tables_summary(self):
         response = self.client.get("/api/v1/test/summary")

@@ -8,6 +8,7 @@ from app.models.master import (
     EmployeeAssignment,
 )
 from app.models.scheduling import (
+    SchedulingDefault,
     ProcessWorkingRule,
     CoverageRequirement,
     WeeklyOffPolicy,
@@ -38,6 +39,7 @@ __all__ = [
     "Process",
     "EmployeeQualification",
     "EmployeeAssignment",
+    "SchedulingDefault",
     "ProcessWorkingRule",
     "CoverageRequirement",
     "WeeklyOffPolicy",

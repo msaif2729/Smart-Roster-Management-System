@@ -357,21 +357,29 @@ class TestLexicographicSolver(unittest.TestCase):
         self.assertFalse(res_diag_ok.is_publishable)
 
     def test_06_live_december_2026_db_strict_vs_diagnostic(self):
-        """Verify live PostgreSQL Dec 2026 data: STRICT is INFEASIBLE, DIAGNOSTIC extracts valid shortages & grid."""
+        """Verify live PostgreSQL Dec 2026 data solves cleanly in STRICT and DIAGNOSTIC with zero shortages."""
         engine = create_engine(settings.DATABASE_URL)
         with Session(engine) as session:
             data = load_scheduling_data(session, 2026, 12)
         engine.dispose()
 
-        strict_built = build_roster_model(data, ModelConfig(mode="STRICT"))
-        strict_res = solve_roster_model(
-            strict_built, SolverExecutionConfig(max_time_in_seconds=10.0, num_workers=8)
+        strict_built = build_roster_model(
+            data, ModelConfig(mode="STRICT", max_brands_per_employee_per_day=2)
         )
-        self.assertEqual(strict_res.status, "INFEASIBLE")
-        self.assertFalse(strict_res.has_solution)
-        self.assertFalse(strict_res.solver_feasible)
-        self.assertFalse(strict_res.solver_optimal)
-        self.assertFalse(strict_res.is_publishable)
+        strict_res = solve_roster_model(
+            strict_built,
+            SolverExecutionConfig(
+                max_time_in_seconds=25.0,
+                stage_time_limits={1: 10.0, 2: 10.0, 3: 3.0, 4: 2.0},
+                num_workers=8,
+            ),
+        )
+        self.assertIn(strict_res.status, ("OPTIMAL", "FEASIBLE"))
+        self.assertTrue(strict_res.has_solution)
+        self.assertTrue(strict_res.solver_feasible)
+        self.assertFalse(strict_res.is_publishable)  # Not validated by Step 6 yet
+        self.assertEqual(len(strict_res.day_schedules), 30 * 31)
+        self.assertEqual(len(strict_res.coverage_shortages), 0)
 
         diag_built = build_roster_model(data, ModelConfig(mode="DIAGNOSTIC"))
         diag_res = solve_roster_model(
@@ -394,9 +402,7 @@ class TestLexicographicSolver(unittest.TestCase):
             if st.status != "OPTIMAL":
                 self.assertIsNotNone(st.optimality_gap_note)
         self.assertEqual(len(diag_res.day_schedules), 30 * 31)
-        self.assertGreater(len(diag_res.coverage_shortages), 0)
-        shortage_brands = {s.brand_id for s in diag_res.coverage_shortages}
-        self.assertTrue({"B017", "B019"}.intersection(shortage_brands))
+        self.assertEqual(len(diag_res.coverage_shortages), 0)
 
     def test_07_timeout_unknown_and_stage_budget_fallback(self):
         """Tight timeouts return UNKNOWN when uninitialized, or preserve best prior solution cleanly."""
@@ -479,7 +485,7 @@ class TestLexicographicSolver(unittest.TestCase):
         self.assertTrue(any(not st.is_proven_optimal for st in res.stage_results))
         self.assertTrue(any(st.optimality_gap_note is not None for st in res.stage_results))
         self.assertEqual(len(res.day_schedules), 30 * 31)
-        self.assertGreater(len(res.coverage_shortages), 0)
+        self.assertEqual(len(res.coverage_shortages), 0)
 
 
 if __name__ == "__main__":

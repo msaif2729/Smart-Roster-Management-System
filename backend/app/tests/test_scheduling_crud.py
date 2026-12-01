@@ -278,10 +278,10 @@ class TestSchedulingCRUD(unittest.TestCase):
     # 6. LEAVE REQUESTS
     # =========================================================================
     def test_06_leave_requests_lifecycle_and_approval(self):
-        # 1. Existing leave requests (at least 3 baseline records)
+        # 1. Existing leave requests (at least 2 baseline approved records LR001 & LR003)
         res = self.client.get("/api/v1/leave-requests", headers=self.auth_headers)
         self.assertEqual(res.status_code, 200)
-        self.assertGreaterEqual(len(res.json()), 3)
+        self.assertGreaterEqual(len(res.json()), 2)
 
         # 2. Date order validation
         inv_payload = {

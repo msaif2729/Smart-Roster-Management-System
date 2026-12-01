@@ -539,13 +539,28 @@ class TestModelBuilder(unittest.TestCase):
         finally:
             engine.dispose()
 
+        expected_y_vars = sum(
+            1
+            for asgn in data.assignments
+            if asgn.employee_id in data.employees
+            for d in data.dates
+            if asgn.valid_from <= d and (asgn.valid_to is None or asgn.valid_to >= d)
+        )
+        expected_daily_eligibility_pairs = sum(
+            len(data.daily_eligibility.get((emp_id, d), set()))
+            for emp_id in data.employees
+            for d in data.dates
+        )
+        self.assertGreater(len(data.assignments), 0)
+        self.assertEqual(expected_y_vars, expected_daily_eligibility_pairs)
+
         built_strict = build_roster_model(data, ModelConfig(mode="STRICT"))
         self.assertEqual(built_strict.model.Validate(), "")
-        self.assertEqual(len(built_strict.x), 30 * 31)
-        self.assertEqual(len(built_strict.y), 168 * 31)
-        self.assertEqual(len(built_strict.s_assign), 30 * 31 * 3)
+        self.assertEqual(len(built_strict.x), len(data.employees) * len(data.dates))
+        self.assertEqual(len(built_strict.y), expected_y_vars)
+        self.assertEqual(len(built_strict.s_assign), len(data.employees) * len(data.dates) * len(data.shifts))
         self.assertEqual(len(built_strict.shortage_hc), 0)
-        self.assertEqual(len(built_strict.weekly_off_ledgers), 30)
+        self.assertEqual(len(built_strict.weekly_off_ledgers), len(data.employees))
         self.assertEqual(built_strict.weekly_off_ledgers["E001"].remaining_required_offs, 4)
         self.assertEqual(built_strict.weekly_off_ledgers["E001"].ending_fractional_balance_sevenths, 3)
 
@@ -553,9 +568,9 @@ class TestModelBuilder(unittest.TestCase):
         self.assertEqual(built_diag.model.Validate(), "")
         self.assertGreater(len(built_diag.shortage_hc), 0)
         self.assertEqual(len(built_diag.stage0_shortage_terms), len(built_diag.shortage_hc))
-        self.assertEqual(len(built_diag.stage1_shift_terms), 30 * 31)
+        self.assertEqual(len(built_diag.stage1_shift_terms), len(data.employees) * len(data.dates))
         self.assertGreater(len(built_diag.stage2_backup_terms), 0)
-        self.assertEqual(len(built_diag.stage3_allocation_terms), 168 * 31)
+        self.assertEqual(len(built_diag.stage3_allocation_terms), expected_y_vars)
 
     def test_11_h6_published_history_without_historical_capacity_no_fallback(self):
         """When published history exists without verified prior capacity, never assume current-month capacity."""

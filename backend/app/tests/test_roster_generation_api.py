@@ -211,24 +211,32 @@ class TestRosterGenerationAPI(unittest.TestCase):
         self.assertEqual(asg_cnt, len(body["assignments"]))
 
     def test_03_live_db_strict_infeasible_and_diagnostic_mode(self):
-        """Run API directly against live PostgreSQL Dec 2026 for STRICT (INFEASIBLE) and DIAGNOSTIC (shortages, non-publishable)."""
-        # Live DB STRICT -> INFEASIBLE cleanly via API
+        """Run API against live PostgreSQL Dec 2026 (STRICT & DIAGNOSTIC) and understaffed INFEASIBLE fixture."""
+        # 1. Live DB STRICT -> FEASIBLE & publishable cleanly via API
         res_strict = self.client.post(
             "/api/v1/rosters/generate",
-            json={"year": 2026, "month": 12, "mode": "STRICT", "max_time_in_seconds": 10.0},
+            json={
+                "year": 2026,
+                "month": 12,
+                "mode": "STRICT",
+                "max_brands_per_employee_per_day": 2,
+                "max_time_in_seconds": 25.0,
+                "stage_time_limits": {"1": 10.0, "2": 10.0, "3": 3.0, "4": 2.0},
+            },
             headers=self.ops_headers,
         )
         self.assertEqual(res_strict.status_code, 200)
         b_strict = res_strict.json()
         self._created_run_ids.append(b_strict["roster_run_id"])
-        self.assertEqual(b_strict["solver_status"], "INFEASIBLE")
-        self.assertEqual(b_strict["recommended_run_status"], "INFEASIBLE")
-        self.assertEqual(b_strict["validation_status"], "FAILED")
-        self.assertFalse(b_strict["is_valid"])
-        self.assertFalse(b_strict["is_publishable"])
-        self.assertEqual(b_strict["day_schedules"], [])
+        self.assertIn(b_strict["solver_status"], ("OPTIMAL", "FEASIBLE"))
+        self.assertIn(b_strict["recommended_run_status"], ("OPTIMAL", "FEASIBLE"))
+        self.assertTrue(b_strict["is_valid"])
+        self.assertTrue(b_strict["is_publishable"])
+        self.assertEqual(len(b_strict["day_schedules"]), 30 * 31)
+        self.assertEqual(b_strict["hard_constraint_errors"], [])
+        self.assertEqual(b_strict["diagnostic_shortages"], [])
 
-        # Live DB DIAGNOSTIC -> mapped shortages, 930 day schedules, non-publishable
+        # 2. Live DB DIAGNOSTIC -> 930 day schedules, zero shortages, still non-publishable
         res_diag = self.client.post(
             "/api/v1/rosters/generate",
             json={
@@ -248,8 +256,45 @@ class TestRosterGenerationAPI(unittest.TestCase):
         self.assertFalse(b_diag["is_publishable"])
         self.assertEqual(len(b_diag["day_schedules"]), 30 * 31)
         self.assertEqual(len(b_diag["employee_workloads"]), 30)
-        self.assertGreater(len(b_diag["diagnostic_shortages"]), 0)
+        self.assertEqual(b_diag["diagnostic_shortages"], [])
         self.assertEqual(b_diag["hard_constraint_errors"], [])
+
+        # 3. Understaffed fixture -> STRICT INFEASIBLE & DIAGNOSTIC shortages cleanly mapped
+        short_fixture = _build_api_strict_fixture()
+        short_fixture.coverage_requirements[("B001", "P001")][0].minimum_staff = 2
+        short_fixture.coverage_requirements[("B001", "P001")][0].maximum_staff = 2
+        for d in short_fixture.dates:
+            if ("B001", "P001") in short_fixture.operating_processes.get(d, set()):
+                short_fixture.daily_coverage[("B001", "P001", d)] = (2, 2, 3.0)
+
+        with patch("app.solver.orchestrator.load_scheduling_data", return_value=short_fixture), patch(
+            "app.solver.orchestrator._load_active_employee_qualifications",
+            return_value={"E001": {"P001"}},
+        ):
+            res_inf = self.client.post(
+                "/api/v1/rosters/generate",
+                json={"year": 2026, "month": 12, "mode": "STRICT", "max_time_in_seconds": 10.0},
+                headers=self.ops_headers,
+            )
+            self.assertEqual(res_inf.status_code, 200)
+            b_inf = res_inf.json()
+            self._created_run_ids.append(b_inf["roster_run_id"])
+            self.assertEqual(b_inf["solver_status"], "INFEASIBLE")
+            self.assertEqual(b_inf["validation_status"], "FAILED")
+            self.assertFalse(b_inf["is_valid"])
+            self.assertFalse(b_inf["is_publishable"])
+            self.assertEqual(b_inf["day_schedules"], [])
+
+            res_short_diag = self.client.post(
+                "/api/v1/rosters/generate",
+                json={"year": 2026, "month": 12, "mode": "DIAGNOSTIC", "max_time_in_seconds": 10.0},
+                headers=self.ops_headers,
+            )
+            self.assertEqual(res_short_diag.status_code, 200)
+            b_short_diag = res_short_diag.json()
+            self._created_run_ids.append(b_short_diag["roster_run_id"])
+            self.assertFalse(b_short_diag["is_publishable"])
+            self.assertGreater(len(b_short_diag["diagnostic_shortages"]), 0)
 
         # Zero-shortage DIAGNOSTIC must also stay non-publishable
         zero_fixture = _build_api_strict_fixture()

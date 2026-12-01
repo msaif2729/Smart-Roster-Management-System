@@ -8,7 +8,7 @@ from app.models.master import Employee
 from app.schemas.scheduling_schemas import (
     EmployeePreferenceCreate,
     EmployeePreferenceUpdate,
-    EmployeePreferenceResponse
+    EmployeePreferenceResponse,
 )
 from app.core.dependencies import require_read_access, require_write_access
 from app.core.id_generator import generate_sequential_id, LOCK_KEY_EMPLOYEE_PREFERENCE
@@ -21,8 +21,9 @@ def get_preferences(
     employee_id: Optional[str] = Query(None),
     weekday: Optional[int] = Query(None, ge=0, le=6),
     preference_type: Optional[str] = Query(None),
+    preference_group_id: Optional[str] = Query(None),
     is_active: Optional[bool] = Query(None),
-    db: Session = Depends(get_db)
+    db: Session = Depends(get_db),
 ):
     query = (
         db.query(EmployeePreference, Employee.full_name, Shift.shift_name)
@@ -36,10 +37,17 @@ def get_preferences(
         query = query.filter(EmployeePreference.weekday == weekday)
     if preference_type:
         query = query.filter(EmployeePreference.preference_type == preference_type)
+    if preference_group_id is not None:
+        query = query.filter(EmployeePreference.preference_group_id == preference_group_id)
     if is_active is not None:
         query = query.filter(EmployeePreference.is_active == is_active)
 
-    results = query.order_by(EmployeePreference.employee_id.asc(), EmployeePreference.weight.desc()).all()
+    results = query.order_by(
+        EmployeePreference.employee_id.asc(),
+        EmployeePreference.preference_group_id.asc().nullslast(),
+        EmployeePreference.preference_rank.asc(),
+        EmployeePreference.weight.desc(),
+    ).all()
 
     response = []
     for pref, emp_name, shift_name in results:
@@ -88,8 +96,10 @@ def create_preference(payload: EmployeePreferenceCreate, db: Session = Depends(g
         weekday=payload.weekday,
         specific_date=payload.specific_date,
         preferred_shift_id=payload.preferred_shift_id,
+        preference_group_id=payload.preference_group_id,
+        preference_rank=payload.preference_rank,
         weight=payload.weight,
-        is_active=payload.is_active
+        is_active=payload.is_active,
     )
     db.add(new_pref)
     db.commit()
@@ -103,16 +113,24 @@ def update_preference(preference_id: str, payload: EmployeePreferenceUpdate, db:
     if not pref:
         raise HTTPException(status_code=404, detail=f"Preference {preference_id} not found")
 
-    if payload.preferred_shift_id:
-        if not db.query(Shift).filter(Shift.shift_id == payload.preferred_shift_id).first():
-            raise HTTPException(status_code=400, detail=f"Shift {payload.preferred_shift_id} does not exist")
+    update_data = payload.model_dump(exclude_unset=True)
+    if "preferred_shift_id" in update_data and update_data["preferred_shift_id"]:
+        if not db.query(Shift).filter(Shift.shift_id == update_data["preferred_shift_id"]).first():
+            raise HTTPException(status_code=400, detail=f"Shift {update_data['preferred_shift_id']} does not exist")
 
-    for field, value in payload.model_dump(exclude_unset=True).items():
+    for field, value in update_data.items():
         setattr(pref, field, value)
 
-    # Re-validate target
     if pref.weekday is None and pref.specific_date is None and pref.preferred_shift_id is None:
-        raise HTTPException(status_code=400, detail="Preference must specify at least one target (weekday, specific_date, or preferred_shift_id)")
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="Preference must specify at least one target (weekday, specific_date, or preferred_shift_id)",
+        )
+    if pref.preference_rank > 1 and not pref.preference_group_id:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="preference_rank > 1 requires a non-empty preference_group_id",
+        )
 
     db.commit()
     db.refresh(pref)
@@ -127,4 +145,3 @@ def delete_preference(preference_id: str, db: Session = Depends(get_db)):
     db.delete(pref)
     db.commit()
     return {"message": f"Preference {preference_id} deleted successfully"}
-
