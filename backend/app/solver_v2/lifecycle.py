@@ -229,7 +229,7 @@ def verify_v2_live_validation_for_publish(
     run: RosterRun,
     notes: Dict[str, Any],
     reconstruct_prior_context_fn: Any,
-) -> Tuple[str, bool, bool, List[str]]:
+) -> Tuple[str, bool, bool, List[str], Dict[str, Any]]:
     """Independently re-validate a persisted V2 run directly before publishing."""
     region_code = str(notes.get("region_code") or "IN-MH")
     year = run.roster_month.year
@@ -315,7 +315,7 @@ def verify_v2_live_validation_for_publish(
         )
         alloc_by_ed.setdefault((a.employee_id, a.work_date), []).append((a.brand_id, a.process_id))
 
-    val_res, _ = validate_v2_candidate(
+    val_res, v2_solve_res = validate_v2_candidate(
         data=data,
         mode=run.mode,
         notes=notes,
@@ -328,5 +328,8 @@ def verify_v2_live_validation_for_publish(
         replacement_off_requirements=saved_replacements,
         prior_context=prior_context,
     )
+    from app.solver_v2.mapper import _build_historical_context_status
+
+    hist_status_dict = _build_historical_context_status(data, val_res, prior_context)
     err_msgs = [f"[{i.code}] {i.message}" for i in val_res.blocking_errors]
-    return val_res.validation_status, val_res.is_valid, val_res.is_publishable, err_msgs
+    return val_res.validation_status, val_res.is_valid, val_res.is_publishable, err_msgs, hist_status_dict

@@ -6,7 +6,7 @@ from typing import Optional
 from app.db.session import get_db
 from app.models.auth import AppUser
 from app.core.security import verify_password, create_access_token
-from app.core.dependencies import get_current_user
+from app.core.dependencies import get_current_user, SUPPORTED_ROLES
 
 router = APIRouter(prefix="/auth", tags=["Authentication"])
 
@@ -53,6 +53,13 @@ def login(payload: LoginRequest, db: Session = Depends(get_db)):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Account is inactive. Please contact an administrator."
+        )
+
+    # Reject unsupported legacy roles (e.g. POD_LEAD)
+    if user.role not in SUPPORTED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Account role '{user.role}' is no longer supported. Please contact an administrator."
         )
 
     token = create_access_token(subject=user.username, role=user.role)

@@ -7,11 +7,11 @@ from datetime import datetime
 from app.db.session import get_db
 from app.models.auth import AppUser
 from app.core.security import hash_password
-from app.core.dependencies import require_admin_access, get_current_user
+from app.core.dependencies import require_admin_access, get_current_user, SUPPORTED_ROLES
 
 router = APIRouter(prefix="/users", tags=["User Management"], dependencies=[Depends(require_admin_access)])
 
-ALLOWED_ROLES = ["ADMIN", "OPERATIONS_MANAGER", "POD_LEAD"]
+ALLOWED_ROLES = list(SUPPORTED_ROLES)
 
 
 class UserResponse(BaseModel):

@@ -285,10 +285,17 @@ class TestWeeklyOffPhase1Enhancements(unittest.TestCase):
             self.assertEqual(p2.status_code, 201)
             created_ids.append(p2.json()["preference_id"])
 
-            # Filter by preference_group_id returns ordered rank 1 then rank 2
+            # Filter by preference_group_id returns ordered rank 1 then rank 2 for OPS_MANAGER; POD_LEAD denied
+            self.assertEqual(
+                self.client.get(
+                    "/api/v1/employee-preferences?preference_group_id=GRP_E003_WKND",
+                    headers=self.pod_headers,
+                ).status_code,
+                403,
+            )
             grp = self.client.get(
                 "/api/v1/employee-preferences?preference_group_id=GRP_E003_WKND",
-                headers=self.pod_headers,
+                headers=self.ops_headers,
             )
             self.assertEqual(grp.status_code, 200)
             items = grp.json()
@@ -307,13 +314,15 @@ class TestWeeklyOffPhase1Enhancements(unittest.TestCase):
                 self.client.delete(f"/api/v1/employee-preferences/{pid}", headers=self.admin_headers)
 
     def test_05_new_endpoints_rbac_permissions(self):
-        """Verify 401 unauthenticated, POD_LEAD read-only (200 GET / 403 PUT), ADMIN/OPS_MANAGER write."""
+        """Verify 401 unauthenticated, 403 for legacy POD_LEAD, 200 for ADMIN/OPS_MANAGER."""
         self.assertEqual(self.client.get("/api/v1/weekly-off-policies/defaults").status_code, 401)
         self.assertEqual(self.client.get("/api/v1/weekly-off-policies/effective").status_code, 401)
         self.assertEqual(self.client.put("/api/v1/weekly-off-policies/defaults", json={"default_max_offs_per_week": 2}).status_code, 401)
 
-        self.assertEqual(self.client.get("/api/v1/weekly-off-policies/defaults", headers=self.pod_headers).status_code, 200)
-        self.assertEqual(self.client.get("/api/v1/weekly-off-policies/effective", headers=self.pod_headers).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/weekly-off-policies/defaults", headers=self.pod_headers).status_code, 403)
+        self.assertEqual(self.client.get("/api/v1/weekly-off-policies/effective", headers=self.pod_headers).status_code, 403)
+        self.assertEqual(self.client.get("/api/v1/weekly-off-policies/defaults", headers=self.ops_headers).status_code, 200)
+        self.assertEqual(self.client.get("/api/v1/weekly-off-policies/effective", headers=self.admin_headers).status_code, 200)
         self.assertEqual(
             self.client.put(
                 "/api/v1/weekly-off-policies/defaults",

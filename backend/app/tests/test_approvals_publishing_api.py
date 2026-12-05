@@ -297,7 +297,7 @@ class TestApprovalsAndPublishingAPI(unittest.TestCase):
             unsub_pub = self.client.post(f"/api/v1/rosters/runs/{run_id}/publish", headers=self.ops_headers)
             self.assertEqual(unsub_pub.status_code, 422, unsub_pub.text)
 
-        # Scenario 1: Valid roster submission creates POD01, POD02, and OPERATIONS_MANAGER PENDING slots
+        # Valid roster submission creates single manager approval slot (no mandatory POD_LEAD rows)
         sub_resp = self.client.post(
             f"/api/v1/rosters/runs/{run_id}/approvals/submit",
             json={"notes": "Ready for Dec 2026 sign-off"},
@@ -307,8 +307,10 @@ class TestApprovalsAndPublishingAPI(unittest.TestCase):
         sub_json = sub_resp.json()
         self.assertEqual(sub_json["approval_status"], "PENDING_APPROVAL")
         self.assertEqual(sub_json["current_submission_round"], 1)
-        self.assertEqual(sub_json["required_pod_approvals"], 2)
+        self.assertEqual(sub_json["required_pod_approvals"], 0)
         self.assertEqual(sub_json["completed_pod_approvals"], 0)
+        self.assertEqual(len(sub_json["current_round_approvals"]), 1)
+        self.assertEqual(sub_json["current_round_approvals"][0]["approval_role"], "OPERATIONS_MANAGER")
         self.assertFalse(sub_json["can_publish"])
         self.assertIsNotNone(sub_json["roster_detail"])
         self.assertEqual(len(sub_json["roster_detail"]["day_schedules"]), 2 * 31)
@@ -317,71 +319,40 @@ class TestApprovalsAndPublishingAPI(unittest.TestCase):
         dup_sub = self.client.post(f"/api/v1/rosters/runs/{run_id}/approvals/submit", headers=self.ops_headers)
         self.assertEqual(dup_sub.status_code, 409)
 
-        # Retrieve pending approvals: POD1 only sees POD01; Ops sees all pending slots
-        pend_pod1 = self.client.get("/api/v1/rosters/approvals/pending", headers=self.pod1_headers).json()
-        self.assertTrue(all(item["pod_id"] == "POD01" for item in pend_pod1["items"]))
-        self.assertTrue(any(item["roster_run_id"] == run_id and item["can_current_user_act"] for item in pend_pod1["items"]))
+        # Pending approvals: legacy POD_LEAD is rejected (403); Ops & Admin see active manager slot
+        self.assertEqual(
+            self.client.get("/api/v1/rosters/approvals/pending", headers=self.pod1_headers).status_code,
+            403,
+        )
+        pend_ops = self.client.get("/api/v1/rosters/approvals/pending", headers=self.ops_headers).json()
+        self.assertTrue(any(item["roster_run_id"] == run_id and item["can_current_user_act"] for item in pend_ops["items"]))
 
-        # Scenario 4: POD1 lead CANNOT approve or reject POD02 -> 403
-        cross_pod = self.client.post(
+        # POD_LEAD CANNOT approve or reject -> 403
+        pod_app = self.client.post(
             f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-            json={"pod_id": "POD02", "comments": "Cross-pod attempt"},
+            json={"comments": "POD_LEAD attempt"},
             headers=self.pod1_headers,
         )
-        self.assertEqual(cross_pod.status_code, 403, cross_pod.text)
+        self.assertEqual(pod_app.status_code, 403, pod_app.text)
 
-        cross_pod_rej = self.client.post(
+        pod_rej = self.client.post(
             f"/api/v1/rosters/runs/{run_id}/approvals/reject",
-            json={"pod_id": "POD02", "reason": "Cross-pod reject attempt"},
+            json={"reason": "POD_LEAD reject attempt"},
             headers=self.pod1_headers,
         )
-        self.assertEqual(cross_pod_rej.status_code, 403, cross_pod_rej.text)
+        self.assertEqual(pod_rej.status_code, 403, pod_rej.text)
 
-        # Scenario 5 guard: Operations Manager cannot grant final approval while pod approvals remain PENDING -> 409
-        early_ops = self.client.post(
-            f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-            json={"comments": "Trying final before pods"},
-            headers=self.ops_headers,
-        )
-        self.assertEqual(early_ops.status_code, 409, early_ops.text)
-
-        # Scenario 3: POD1 lead approves POD01
-        ok_pod1 = self.client.post(
-            f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-            json={"comments": "POD01 schedule looks good"},
-            headers=self.pod1_headers,
-        )
-        self.assertEqual(ok_pod1.status_code, 200, ok_pod1.text)
-        self.assertEqual(ok_pod1.json()["completed_pod_approvals"], 1)
-
-        # Scenario 6: Duplicate POD01 approval prevented -> 409
-        dup_pod1 = self.client.post(
-            f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-            json={"pod_id": "POD01"},
-            headers=self.pod1_headers,
-        )
-        self.assertEqual(dup_pod1.status_code, 409, dup_pod1.text)
-
-        # POD2 lead approves POD02
-        ok_pod2 = self.client.post(
-            f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-            json={"pod_id": "POD02", "comments": "POD02 approved"},
-            headers=self.pod2_headers,
-        )
-        self.assertEqual(ok_pod2.status_code, 200, ok_pod2.text)
-        self.assertEqual(ok_pod2.json()["pending_pod_approvals"], 0)
-
-        # Scenario 11: Publish while Operations Manager approval is still pending -> 422
+        # Publish while manager approval is still pending -> 422
         with patch("app.solver.approval_service.load_scheduling_data", return_value=data), patch(
             "app.solver.approval_service._load_active_employee_qualifications", return_value=quals
         ):
             no_ops_pub = self.client.post(f"/api/v1/rosters/runs/{run_id}/publish", headers=self.ops_headers)
             self.assertEqual(no_ops_pub.status_code, 422, no_ops_pub.text)
 
-        # Scenario 5: Operations Manager grants final approval
+        # Operations Manager approves directly without waiting for POD_LEAD
         ops_ok = self.client.post(
             f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-            json={"comments": "Final OPS sign-off"},
+            json={"comments": "Manager sign-off"},
             headers=self.ops_headers,
         )
         self.assertEqual(ops_ok.status_code, 200, ops_ok.text)
@@ -432,17 +403,50 @@ class TestApprovalsAndPublishingAPI(unittest.TestCase):
             )
             self.assertEqual(ov_pub.status_code, 409, ov_pub.text)
 
-        # Scenario 17: Approval & publish audit history verified
+        # Scenario 17: Legacy POD_LEAD denied (403); Approval & publish audit history verified for OPS/ADMIN
+        self.assertEqual(
+            self.client.get(
+                f"/api/v1/rosters/runs/{run_id}/approvals/history",
+                headers=self.pod1_headers,
+            ).status_code,
+            403,
+        )
         hist = self.client.get(
             f"/api/v1/rosters/runs/{run_id}/approvals/history",
-            headers=self.pod1_headers,
+            headers=self.ops_headers,
         )
         self.assertEqual(hist.status_code, 200, hist.text)
         hist_json = hist.json()
-        self.assertEqual(len(hist_json["approvals"]), 3)
+        self.assertEqual(len(hist_json["approvals"]), 1)
         change_types = [cl["change_type"] for cl in hist_json["audit_logs"]]
         self.assertIn("APPROVAL", change_types)
         self.assertIn("PUBLISH", change_types)
+
+        # Legacy pending POD_LEAD rows on an older run must NOT block OPS/ADMIN approval or publish
+        leg_gen = self._generate_strict_run(data, name="10D Legacy Pending Pods")
+        leg_id = leg_gen["roster_run_id"]
+        self.assertEqual(
+            self.client.post(f"/api/v1/rosters/runs/{leg_id}/approvals/submit", headers=self.ops_headers).status_code,
+            200,
+        )
+        self.db.add(
+            RosterApproval(
+                roster_run_id=leg_id,
+                pod_id="POD01",
+                submission_round=1,
+                approval_role="POD_LEAD",
+                decision="PENDING",
+            )
+        )
+        self.db.commit()
+        leg_app = self.client.post(
+            f"/api/v1/rosters/runs/{leg_id}/approvals/approve",
+            json={"comments": "Manager approves despite legacy POD_LEAD PENDING row"},
+            headers=self.ops_headers,
+        )
+        self.assertEqual(leg_app.status_code, 200, leg_app.text)
+        self.assertEqual(leg_app.json()["approval_status"], "APPROVED")
+        self.assertTrue(leg_app.json()["can_publish"])
 
     # ------------------------------------------------------------------
     # Scenarios 2, 8, 9, 10: Invalid submissions & publish rejections
@@ -498,14 +502,6 @@ class TestApprovalsAndPublishingAPI(unittest.TestCase):
             200,
         )
         self.assertEqual(
-            self.client.post(f"/api/v1/rosters/runs/{rid}/approvals/approve", headers=self.pod1_headers).status_code,
-            200,
-        )
-        self.assertEqual(
-            self.client.post(f"/api/v1/rosters/runs/{rid}/approvals/approve", headers=self.pod2_headers).status_code,
-            200,
-        )
-        self.assertEqual(
             self.client.post(f"/api/v1/rosters/runs/{rid}/approvals/approve", headers=self.ops_headers).status_code,
             200,
         )
@@ -548,14 +544,18 @@ class TestApprovalsAndPublishingAPI(unittest.TestCase):
         blank_rej = self.client.post(
             f"/api/v1/rosters/runs/{run_id}/approvals/reject",
             json={"reason": "   "},
-            headers=self.pod1_headers,
+            headers=self.ops_headers,
         )
         self.assertEqual(blank_rej.status_code, 422)
 
-        # POD1 approves, then OPS rejects with explicit reason
+        # POD_LEAD cannot reject -> 403; OPS/ADMIN rejects with explicit reason
         self.assertEqual(
-            self.client.post(f"/api/v1/rosters/runs/{run_id}/approvals/approve", headers=self.pod1_headers).status_code,
-            200,
+            self.client.post(
+                f"/api/v1/rosters/runs/{run_id}/approvals/reject",
+                json={"reason": "Unauthorized pod lead reject"},
+                headers=self.pod1_headers,
+            ).status_code,
+            403,
         )
         ops_rej = self.client.post(
             f"/api/v1/rosters/runs/{run_id}/approvals/reject",
@@ -565,14 +565,14 @@ class TestApprovalsAndPublishingAPI(unittest.TestCase):
         self.assertEqual(ops_rej.status_code, 200, ops_rej.text)
         self.assertEqual(ops_rej.json()["approval_status"], "REJECTED")
 
-        # Remaining pending pod in rejected round cannot be approved -> 409
+        # Duplicate approve/decision in rejected round blocked -> 409
         after_rej_app = self.client.post(
             f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-            headers=self.pod2_headers,
+            headers=self.admin_headers,
         )
         self.assertEqual(after_rej_app.status_code, 409)
 
-        # Resubmit creates round 2 while preserving round 1 APPROVED + REJECTED history!
+        # Resubmit creates round 2 while preserving round 1 REJECTED history!
         resub = self.client.post(
             f"/api/v1/rosters/runs/{run_id}/approvals/submit",
             json={"notes": "Resubmitted round 2"},
@@ -586,7 +586,7 @@ class TestApprovalsAndPublishingAPI(unittest.TestCase):
             f"/api/v1/rosters/runs/{run_id}/approvals/history",
             headers=self.ops_headers,
         ).json()
-        self.assertEqual(len(hist["approvals"]), 6)  # 3 rows from round 1 + 3 rows from round 2
+        self.assertEqual(len(hist["approvals"]), 2)  # 1 row from round 1 + 1 row from round 2
         self.assertTrue(any(a["submission_round"] == 1 and a["decision"] == "REJECTED" for a in hist["approvals"]))
 
     # ------------------------------------------------------------------
@@ -601,14 +601,6 @@ class TestApprovalsAndPublishingAPI(unittest.TestCase):
             rid = g["roster_run_id"]
             self.assertEqual(
                 self.client.post(f"/api/v1/rosters/runs/{rid}/approvals/submit", headers=self.ops_headers).status_code,
-                200,
-            )
-            self.assertEqual(
-                self.client.post(f"/api/v1/rosters/runs/{rid}/approvals/approve", headers=self.pod1_headers).status_code,
-                200,
-            )
-            self.assertEqual(
-                self.client.post(f"/api/v1/rosters/runs/{rid}/approvals/approve", headers=self.pod2_headers).status_code,
                 200,
             )
             self.assertEqual(

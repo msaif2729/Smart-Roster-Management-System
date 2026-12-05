@@ -406,16 +406,16 @@ def select_replacement_off(
     "/approvals/pending",
     response_model=PendingApprovalsListResponse,
     status_code=status.HTTP_200_OK,
-    summary="List pending roster approval slots awaiting review",
+    summary="List pending roster approval slots awaiting manager review",
 )
 def get_pending_approvals(
     pod_id: Optional[str] = Query(default=None, min_length=1, max_length=20),
-    approval_role: Optional[Literal["POD_LEAD", "OPERATIONS_MANAGER", "ADMIN"]] = Query(default=None),
+    approval_role: Optional[Literal["OPERATIONS_MANAGER", "ADMIN"]] = Query(default=None),
     roster_run_id: Optional[int] = Query(default=None, ge=1),
     current_user: AppUser = Depends(require_read_access),
     db: Session = Depends(get_db),
 ):
-    """Retrieve pending approvals scoped cleanly by user role (POD_LEAD sees assigned pods)."""
+    """Retrieve active pending manager approvals visible to the current user."""
     return list_pending_approvals(
         db=db,
         current_user=current_user,
@@ -521,15 +521,15 @@ def get_run_approval_history_endpoint(
     "/runs/{roster_run_id}/approvals/approve",
     response_model=RosterApprovalSummaryResponse,
     status_code=status.HTTP_200_OK,
-    summary="Approve a roster run (POD_LEAD per assigned pod, OPERATIONS_MANAGER final, or ADMIN oversight)",
+    summary="Approve a roster run (ADMIN or OPERATIONS_MANAGER)",
 )
 def approve_roster_endpoint(
     roster_run_id: int,
     payload: Optional[RosterApproveRequest] = None,
-    current_user: AppUser = Depends(require_read_access),
+    current_user: AppUser = Depends(require_write_access),
     db: Session = Depends(get_db),
 ):
-    """Record an authorized pod-level or final approval atomically with audit trail."""
+    """Record an authorized manager/admin approval atomically with audit trail."""
     req = payload or RosterApproveRequest()
     try:
         return approve_roster_run(
@@ -569,12 +569,12 @@ def approve_roster_endpoint(
     "/runs/{roster_run_id}/approvals/reject",
     response_model=RosterApprovalSummaryResponse,
     status_code=status.HTTP_200_OK,
-    summary="Reject a submitted roster run with a mandatory reason",
+    summary="Reject a submitted roster run with a mandatory reason (ADMIN or OPERATIONS_MANAGER)",
 )
 def reject_roster_endpoint(
     roster_run_id: int,
     payload: RosterRejectRequest,
-    current_user: AppUser = Depends(require_read_access),
+    current_user: AppUser = Depends(require_write_access),
     db: Session = Depends(get_db),
 ):
     """Reject the active approval round with a mandatory reason and preserve audit history."""

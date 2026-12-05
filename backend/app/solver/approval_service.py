@@ -147,7 +147,11 @@ def _derive_approval_round_state(
     notes: Dict[str, Any],
     run_status: str,
 ) -> Tuple[str, int, List[RosterApproval], int, int, int, Optional[str]]:
-    """Compute effective approval state and active round breakdown from DB rows."""
+    """Compute effective approval state and active round breakdown from DB rows.
+
+    Manager approvals (OPERATIONS_MANAGER / ADMIN) govern round completion. Legacy
+    POD_LEAD rows remain inspectable in history without blocking approval or publish.
+    """
     if not approvals:
         if run_status == "PUBLISHED":
             return "PUBLISHED", 0, [], 0, 0, 0, None
@@ -157,13 +161,12 @@ def _derive_approval_round_state(
 
     current_round = max(int(a.submission_round) for a in approvals)
     round_rows = [a for a in approvals if int(a.submission_round) == current_round]
-    pod_rows = [a for a in round_rows if a.approval_role == "POD_LEAD"]
-    ops_rows = [a for a in round_rows if a.approval_role in {"OPERATIONS_MANAGER", "ADMIN"}]
+    mgr_rows = [a for a in round_rows if a.approval_role in {"OPERATIONS_MANAGER", "ADMIN"}]
 
-    req_pods = len(pod_rows)
-    done_pods = sum(1 for a in pod_rows if a.decision == "APPROVED")
-    pend_pods = sum(1 for a in pod_rows if a.decision == "PENDING")
-    ops_decision = ops_rows[-1].decision if ops_rows else None
+    req_pods = 0
+    done_pods = 0
+    pend_pods = 0
+    ops_decision = mgr_rows[-1].decision if mgr_rows else None
 
     if run_status == "PUBLISHED":
         eff_status = "PUBLISHED"
@@ -173,7 +176,7 @@ def _derive_approval_round_state(
         eff_status = "INVALIDATED"
     elif any(a.decision == "REJECTED" for a in round_rows):
         eff_status = "REJECTED"
-    elif all(a.decision == "APPROVED" for a in round_rows):
+    elif mgr_rows and all(a.decision == "APPROVED" for a in mgr_rows):
         eff_status = "APPROVED"
     else:
         eff_status = "PENDING_APPROVAL"
@@ -181,10 +184,128 @@ def _derive_approval_round_state(
     return eff_status, current_round, round_rows, req_pods, done_pods, pend_pods, ops_decision
 
 
+def _evaluate_v2_historical_publish_gate(
+    run: RosterRun,
+    notes: Dict[str, Any],
+    *,
+    hist_dict: Optional[Dict[str, Any]],
+    ack_requested: bool,
+    ack_reason: Optional[str],
+    current_user: Optional[AppUser],
+    enforce_existing_or_new_ack: bool,
+) -> Optional[Tuple[Dict[str, Any], Optional[RosterChangeLog]]]:
+    """Enforce V2 partial/cold-start historical context gates without altering verification flags."""
+    if str(notes.get("solver_engine") or "v1") != "v2":
+        return None
+    hc = hist_dict if isinstance(hist_dict, dict) else (
+        notes.get("historical_context_status")
+        if isinstance(notes.get("historical_context_status"), dict)
+        else {}
+    )
+    hist_state = str(hc.get("historical_status") or "COMPLETE")
+    rid = int(run.roster_run_id)
+
+    if hist_state == "PARTIAL_MISSING":
+        raise RosterApprovalValidationError(
+            "PARTIAL_HISTORY_PUBLISH_BLOCKED",
+            (
+                f"Roster run {rid} is blocked from submission/approval/publishing because previous-month "
+                "history is partially missing for active employees."
+            ),
+            rid,
+            blockers=[
+                "Previous-month history is partially missing for active employees; boundary checks could not be verified."
+            ],
+        )
+
+    if hist_state != "COLD_START_MISSING":
+        return None
+
+    existing_ack = (
+        notes.get("cold_start_acknowledgement")
+        if isinstance(notes.get("cold_start_acknowledgement"), dict)
+        else {}
+    )
+    existing_valid = bool(
+        existing_ack.get("acknowledged") is True and notes.get("approval_status") != "INVALIDATED"
+    )
+
+    if ack_requested:
+        if current_user is None or current_user.role not in {"ADMIN", "OPERATIONS_MANAGER"}:
+            raise RosterApprovalForbiddenError(
+                "COLD_START_ACKNOWLEDGEMENT_FORBIDDEN",
+                "Only ADMIN or OPERATIONS_MANAGER can acknowledge cold-start missing history.",
+            )
+        clean_reason = ack_reason.strip() if ack_reason and ack_reason.strip() else ""
+        if not clean_reason:
+            raise RosterApprovalValidationError(
+                "COLD_START_ACKNOWLEDGEMENT_REASON_REQUIRED",
+                "Explicit `acknowledgement_reason` is required when acknowledging cold-start missing prior history.",
+                rid,
+                blockers=["Non-empty acknowledgement_reason is required for cold-start publishing."],
+            )
+        now_utc = datetime.now(timezone.utc)
+        snap = _actor_snapshot(current_user)
+        ack_payload = {
+            "acknowledged": True,
+            "acknowledged_by_user_id": current_user.user_id,
+            "acknowledged_by_employee_id": current_user.employee_id,
+            "acknowledged_by": current_user.username,
+            "acknowledged_by_role": current_user.role,
+            "acknowledged_at": now_utc.isoformat(),
+            "acknowledgement_reason": clean_reason,
+            "unverified_checks": list(hc.get("unverified_checks") or []),
+            "boundary_checks_fully_verified": False,
+        }
+        ack_log = RosterChangeLog(
+            roster_run_id=rid,
+            changed_by=current_user.employee_id,
+            changed_by_user_id=current_user.user_id,
+            changer_snapshot=snap,
+            change_type="APPROVAL",
+            entity_type="HISTORICAL_CONTEXT_ACK",
+            entity_id=str(rid),
+            before_data={
+                "cold_start_acknowledged": existing_valid,
+                "historical_status": hist_state,
+                "boundary_checks_fully_verified": False,
+                "unverified_checks": list(hc.get("unverified_checks") or []),
+            },
+            after_data={
+                "cold_start_acknowledged": True,
+                "historical_status": hist_state,
+                "boundary_checks_fully_verified": False,
+                "unverified_checks": list(hc.get("unverified_checks") or []),
+                "acknowledged_by_user_id": current_user.user_id,
+                "acknowledged_by": current_user.username,
+                "acknowledged_by_role": current_user.role,
+                "acknowledged_at": now_utc.isoformat(),
+            },
+            reason=clean_reason,
+        )
+        return ack_payload, ack_log
+
+    if enforce_existing_or_new_ack and not existing_valid:
+        raise RosterApprovalValidationError(
+            "COLD_START_ACKNOWLEDGEMENT_REQUIRED",
+            (
+                f"Roster run {rid} has missing previous-month history (cold start). Explicit auditable "
+                "ADMIN or OPERATIONS_MANAGER acknowledgement is required before approval or publishing."
+            ),
+            rid,
+            blockers=[
+                "Cold-start missing previous-month history requires explicit ADMIN/OPERATIONS_MANAGER acknowledgement."
+            ],
+        )
+    return (existing_ack, None) if existing_valid else None
+
+
 def _collect_static_blockers(
     db: Session,
     run: RosterRun,
     notes: Dict[str, Any],
+    *,
+    allow_cold_start_ack: bool = False,
 ) -> List[str]:
     """Check non-lock eligibility blockers for submission or publishing."""
     blockers: List[str] = []
@@ -200,7 +321,14 @@ def _collect_static_blockers(
         blockers.append("Independent roster validation has not completed.")
     if not is_valid:
         blockers.append(f"Independent validation failed (validation_status='{val_status}').")
-    if not is_publishable and run.status != "SUPERSEDED":
+
+    is_v2 = str(notes.get("solver_engine") or "v1") == "v2"
+    hc = notes.get("historical_context_status") if isinstance(notes.get("historical_context_status"), dict) else {}
+    hist_state = str(hc.get("historical_status") or "COMPLETE")
+    bypass_for_pending_ack = (
+        allow_cold_start_ack and is_v2 and is_valid and hist_state == "COLD_START_MISSING"
+    )
+    if not is_publishable and run.status != "SUPERSEDED" and not bypass_for_pending_ack:
         blockers.append(val_reason or "Roster is marked non-publishable.")
 
     sched_cnt = db.execute(
@@ -233,7 +361,7 @@ def _verify_live_independent_validation_for_publish(
     db: Session,
     run: RosterRun,
     notes: Dict[str, Any],
-) -> Tuple[str, bool, bool, List[str]]:
+) -> Tuple[str, bool, bool, List[str], Optional[Dict[str, Any]]]:
     """Independently re-validate persisted schedules, assignments, and obligations right before publish."""
     if str(notes.get("solver_engine") or "v1") == "v2":
         from app.solver_v2.lifecycle import verify_v2_live_validation_for_publish
@@ -371,7 +499,7 @@ def _verify_live_independent_validation_for_publish(
     err_msgs: List[str] = [
         f"[{i.code}] {i.message}" for i in val_res.blocking_errors
     ]
-    return val_res.validation_status, val_res.is_valid, val_res.is_publishable, err_msgs
+    return val_res.validation_status, val_res.is_valid, val_res.is_publishable, err_msgs, None
 
 
 def _load_owned_pod_ids(db: Session, user: AppUser) -> Set[str]:
@@ -410,7 +538,12 @@ def submit_roster_for_approval(
     request: RosterSubmitApprovalRequest,
     current_user: AppUser,
 ) -> RosterApprovalSummaryResponse:
-    """Validate eligibility and submit a STRICT solved roster run for approval."""
+    """Validate eligibility and submit a STRICT solved roster run for manager/admin approval."""
+    if current_user.role not in {"ADMIN", "OPERATIONS_MANAGER"}:
+        raise RosterApprovalForbiddenError(
+            "APPROVAL_SUBMIT_FORBIDDEN",
+            "Only ADMIN or OPERATIONS_MANAGER can submit a roster for approval.",
+        )
     try:
         run = db.scalars(
             select(RosterRun)
@@ -428,7 +561,9 @@ def submit_roster_for_approval(
             )
 
         notes, _ = _safe_parse_notes(run.notes)
-        blockers = _collect_static_blockers(db, run, notes)
+        blockers = _collect_static_blockers(
+            db, run, notes, allow_cold_start_ack=request.acknowledge_missing_prior_history
+        )
         if blockers:
             raise RosterApprovalValidationError(
                 "ROSTER_NOT_ELIGIBLE_FOR_APPROVAL",
@@ -436,6 +571,16 @@ def submit_roster_for_approval(
                 roster_run_id,
                 blockers=blockers,
             )
+
+        ack_result = _evaluate_v2_historical_publish_gate(
+            run,
+            notes,
+            hist_dict=None,
+            ack_requested=request.acknowledge_missing_prior_history,
+            ack_reason=request.acknowledgement_reason,
+            current_user=current_user,
+            enforce_existing_or_new_ack=True,
+        )
 
         existing = list(
             db.scalars(
@@ -455,65 +600,24 @@ def submit_roster_for_approval(
             )
 
         new_round = cur_round + 1
-        pod_ids = list(
-            db.scalars(
-                select(Employee.pod_id)
-                .join(RosterDaySchedule, RosterDaySchedule.employee_id == Employee.employee_id)
-                .filter(
-                    RosterDaySchedule.roster_run_id == roster_run_id,
-                    Employee.pod_id.isnot(None),
-                )
-                .distinct()
-                .order_by(Employee.pod_id.asc())
-            ).all()
-        )
-        pods_map: Dict[str, Pod] = {}
-        if pod_ids:
-            for p in db.scalars(select(Pod).filter(Pod.pod_id.in_(pod_ids))).all():
-                pods_map[p.pod_id] = p
-
         now_utc = datetime.now(timezone.utc)
         submitter_snap = _actor_snapshot(current_user)
-        new_rows: List[RosterApproval] = []
-        for pid in pod_ids:
-            pod_obj = pods_map.get(pid)
-            new_rows.append(
-                RosterApproval(
-                    roster_run_id=roster_run_id,
-                    pod_id=pid,
-                    submission_round=new_round,
-                    approver_employee_id=pod_obj.lead_employee_id if pod_obj else None,
-                    approver_user_id=None,
-                    approver_snapshot=None,
-                    submitted_by_user_id=current_user.user_id,
-                    submitted_by_snapshot=submitter_snap,
-                    submitted_at=now_utc,
-                    approval_role="POD_LEAD",
-                    decision="PENDING",
-                    comments=None,
-                    decided_at=None,
-                )
-            )
-
-        # Always add final OPERATIONS_MANAGER sign-off slot
-        new_rows.append(
-            RosterApproval(
-                roster_run_id=roster_run_id,
-                pod_id=None,
-                submission_round=new_round,
-                approver_employee_id=None,
-                approver_user_id=None,
-                approver_snapshot=None,
-                submitted_by_user_id=current_user.user_id,
-                submitted_by_snapshot=submitter_snap,
-                submitted_at=now_utc,
-                approval_role="OPERATIONS_MANAGER",
-                decision="PENDING",
-                comments=None,
-                decided_at=None,
-            )
+        manager_slot = RosterApproval(
+            roster_run_id=roster_run_id,
+            pod_id=None,
+            submission_round=new_round,
+            approver_employee_id=None,
+            approver_user_id=None,
+            approver_snapshot=None,
+            submitted_by_user_id=current_user.user_id,
+            submitted_by_snapshot=submitter_snap,
+            submitted_at=now_utc,
+            approval_role="OPERATIONS_MANAGER",
+            decision="PENDING",
+            comments=None,
+            decided_at=None,
         )
-        db.add_all(new_rows)
+        db.add(manager_slot)
         db.flush()
 
         updated_notes = dict(notes)
@@ -526,6 +630,11 @@ def submit_roster_for_approval(
             }
         )
         updated_notes.pop("approval_invalidated_at", None)
+        if ack_result is not None:
+            ack_payload, ack_log = ack_result
+            updated_notes["cold_start_acknowledgement"] = ack_payload
+            if ack_log is not None:
+                db.add(ack_log)
         run.notes = json.dumps(updated_notes, default=_json_default)
 
         clean_notes = request.notes.strip() if request.notes and request.notes.strip() else None
@@ -543,7 +652,8 @@ def submit_roster_for_approval(
                     "action": "SUBMIT_FOR_APPROVAL",
                     "approval_status": "PENDING_APPROVAL",
                     "submission_round": new_round,
-                    "pod_ids": pod_ids,
+                    "approval_roles": ["OPERATIONS_MANAGER"],
+                    "cold_start_acknowledged": bool(updated_notes.get("cold_start_acknowledgement", {}).get("acknowledged")),
                     "actor_role": current_user.role,
                 },
                 reason=clean_notes,
@@ -565,13 +675,17 @@ def list_pending_approvals(
     approval_role: Optional[str] = None,
     roster_run_id: Optional[int] = None,
 ) -> PendingApprovalsListResponse:
-    """List pending approval slots visible to the caller with actionability flags."""
+    """List pending manager approval slots (legacy POD_LEAD rows do not block)."""
+    if current_user.role not in {"ADMIN", "OPERATIONS_MANAGER"}:
+        return PendingApprovalsListResponse(total=0, items=[])
+
     query = (
         select(RosterApproval)
         .join(RosterRun, RosterApproval.roster_run_id == RosterRun.roster_run_id)
         .options(joinedload(RosterApproval.roster_run), joinedload(RosterApproval.pod))
         .filter(
             RosterApproval.decision == "PENDING",
+            RosterApproval.approval_role.in_(("OPERATIONS_MANAGER", "ADMIN")),
             RosterRun.status.in_(("OPTIMAL", "FEASIBLE")),
         )
         .order_by(RosterRun.created_at.desc(), RosterApproval.approval_id.asc())
@@ -584,11 +698,10 @@ def list_pending_approvals(
         query = query.filter(RosterApproval.roster_run_id == roster_run_id)
 
     pending_rows = list(db.scalars(query).all())
-    owned_pods = _load_owned_pod_ids(db, current_user) if current_user.role == "POD_LEAD" else set()
 
     # Load all approvals per referenced run once so we filter cleanly to active un-rejected latest rounds
     run_ids = sorted({int(r.roster_run_id) for r in pending_rows})
-    round_state_by_run: Dict[int, Tuple[str, int, int]] = {}
+    round_state_by_run: Dict[int, Tuple[str, int]] = {}
     if run_ids:
         all_run_apprs = list(
             db.scalars(
@@ -603,29 +716,17 @@ def list_pending_approvals(
             if rid in round_state_by_run:
                 continue
             r_notes, _ = _safe_parse_notes(r_row.roster_run.notes)
-            eff_st, cur_rd, _, _, _, pend_pods, _ = _derive_approval_round_state(
+            eff_st, cur_rd, _, _, _, _, _ = _derive_approval_round_state(
                 apprs_by_run.get(rid, []), r_notes, r_row.roster_run.status
             )
-            round_state_by_run[rid] = (eff_st, cur_rd, pend_pods)
+            round_state_by_run[rid] = (eff_st, cur_rd)
 
     items: List[PendingApprovalItemResponse] = []
     for row in pending_rows:
         rid = int(row.roster_run_id)
-        eff_st, cur_rd, pend_pods = round_state_by_run.get(rid, ("PENDING_APPROVAL", 1, 0))
+        eff_st, cur_rd = round_state_by_run.get(rid, ("PENDING_APPROVAL", 1))
         if eff_st != "PENDING_APPROVAL" or int(row.submission_round) != cur_rd:
             continue
-
-        if current_user.role == "POD_LEAD":
-            if row.approval_role != "POD_LEAD" or not row.pod_id or row.pod_id not in owned_pods:
-                continue
-            can_act = True
-        elif current_user.role == "OPERATIONS_MANAGER":
-            can_act = (row.approval_role == "OPERATIONS_MANAGER" and pend_pods == 0)
-        else:  # ADMIN oversight
-            can_act = (
-                row.approval_role == "POD_LEAD"
-                or (row.approval_role in {"OPERATIONS_MANAGER", "ADMIN"} and pend_pods == 0)
-            )
 
         run_obj = row.roster_run
         r_notes, _ = _safe_parse_notes(run_obj.notes)
@@ -642,7 +743,7 @@ def list_pending_approvals(
                 run_status=run_obj.status,
                 region_code=str(r_notes.get("region_code") or "IN-MH"),
                 is_publishable=is_pub,
-                can_current_user_act=can_act,
+                can_current_user_act=True,
                 roster_detail_path=f"/api/v1/rosters/runs/{rid}",
             )
         )
@@ -678,10 +779,8 @@ def get_roster_approval_summary(
     elif eff_status == "INVALIDATED":
         blockers.append("Prior approvals were invalidated by a manual edit; resubmit for approval.")
     else:
-        if pend_pods > 0:
-            blockers.append(f"{pend_pods} pod-level approval(s) remain PENDING.")
         if ops_decision != "APPROVED":
-            blockers.append("Operations Manager final approval is PENDING.")
+            blockers.append("Manager approval (OPERATIONS_MANAGER / ADMIN) is PENDING.")
 
     can_submit = (
         run.status in {"OPTIMAL", "FEASIBLE"}
@@ -788,87 +887,42 @@ def _apply_approval_decision(
                 roster_run_id,
             )
 
-        pod_rows = [r for r in round_rows if r.approval_role == "POD_LEAD"]
-        ops_row = next((r for r in round_rows if r.approval_role == "OPERATIONS_MANAGER"), None)
+        if current_user.role not in {"ADMIN", "OPERATIONS_MANAGER"}:
+            raise RosterApprovalForbiddenError(
+                "APPROVAL_DECISION_FORBIDDEN",
+                f"Role '{current_user.role}' is not permitted to approve or reject rosters; only ADMIN or OPERATIONS_MANAGER may decide.",
+            )
 
-        target_slot: Optional[RosterApproval] = None
-        if current_user.role == "POD_LEAD":
-            owned_pods = _load_owned_pod_ids(db, current_user)
-            if not owned_pods:
-                raise RosterApprovalForbiddenError(
-                    "POD_LEAD_NO_ASSIGNED_POD",
-                    f"User '{current_user.username}' is not assigned as lead of any Pod.",
-                )
-            resolved_pod_id = pod_id
-            if resolved_pod_id is not None:
-                if resolved_pod_id not in owned_pods:
-                    raise RosterApprovalForbiddenError(
-                        "POD_LEAD_CROSS_POD_FORBIDDEN",
-                        (
-                            f"Pod Lead '{current_user.username}' is only assigned to pod(s) "
-                            f"{sorted(owned_pods)} and cannot {decision.lower()} pod '{resolved_pod_id}'."
-                        ),
-                    )
-            else:
-                matching_owned = [r.pod_id for r in pod_rows if r.pod_id in owned_pods]
-                if len(matching_owned) == 1:
-                    resolved_pod_id = matching_owned[0]
-                elif len(owned_pods) == 1:
-                    resolved_pod_id = next(iter(owned_pods))
-                else:
-                    raise RosterApprovalValidationError(
-                        "POD_ID_REQUIRED",
-                        "Pod Lead leads multiple pods; specify explicit `pod_id`.",
-                        roster_run_id,
-                    )
+        if decision == "APPROVED":
+            _evaluate_v2_historical_publish_gate(
+                run,
+                notes,
+                hist_dict=None,
+                ack_requested=False,
+                ack_reason=None,
+                current_user=current_user,
+                enforce_existing_or_new_ack=True,
+            )
 
-            target_slot = next((r for r in pod_rows if r.pod_id == resolved_pod_id), None)
-            if target_slot is None:
-                raise RosterApprovalNotFoundError(
-                    f"No POD_LEAD approval slot found for pod '{resolved_pod_id}' on run {roster_run_id}."
-                )
-
-        elif current_user.role == "OPERATIONS_MANAGER":
-            if pod_id is not None:
-                raise RosterApprovalForbiddenError(
-                    "OPS_CROSS_ROLE_POD_APPROVAL_FORBIDDEN",
-                    "OPERATIONS_MANAGER performs final run approval rather than pod-scoped POD_LEAD sign-off.",
-                )
-            if decision == "APPROVED" and any(r.decision != "APPROVED" for r in pod_rows):
-                raise RosterApprovalConflictError(
-                    "POD_APPROVALS_PENDING",
-                    "Cannot grant final Operations Manager approval while pod-level approvals are still pending.",
-                    roster_run_id,
-                )
-            target_slot = ops_row
-
-        elif current_user.role == "ADMIN":
-            if pod_id is not None:
-                target_slot = next((r for r in pod_rows if r.pod_id == pod_id), None)
-                if target_slot is None:
-                    raise RosterApprovalNotFoundError(
-                        f"No POD_LEAD approval slot found for pod '{pod_id}' on run {roster_run_id}."
-                    )
-            else:
-                if decision == "APPROVED" and any(r.decision != "APPROVED" for r in pod_rows):
-                    raise RosterApprovalConflictError(
-                        "POD_APPROVALS_PENDING",
-                        "Cannot grant final approval while pod-level approvals remain pending.",
-                        roster_run_id,
-                    )
-                target_slot = ops_row
+        legacy_pending_pods = [
+            r for r in round_rows if r.approval_role == "POD_LEAD" and r.decision == "PENDING"
+        ]
+        target_slot = next(
+            (r for r in round_rows if r.approval_role in {"OPERATIONS_MANAGER", "ADMIN"}),
+            None,
+        )
+        _ = pod_id  # Pod-level sign-off is no longer required; manager slot governs the run.
 
         if target_slot is None:
             raise RosterApprovalNotFoundError(
-                f"Target approval slot for role '{current_user.role}' on run {roster_run_id} was not found."
+                f"Target manager approval slot for run {roster_run_id} was not found."
             )
 
         if target_slot.decision != "PENDING":
             raise RosterApprovalConflictError(
                 "DUPLICATE_APPROVAL_NOT_ALLOWED",
                 (
-                    f"Approval slot #{target_slot.approval_id} ({target_slot.approval_role}"
-                    f"{'/' + target_slot.pod_id if target_slot.pod_id else ''}) "
+                    f"Approval slot #{target_slot.approval_id} ({target_slot.approval_role}) "
                     f"was already decided as '{target_slot.decision}'."
                 ),
                 roster_run_id,
@@ -886,6 +940,14 @@ def _apply_approval_decision(
         target_slot.comments = clean_comment
         target_slot.decided_at = now_utc
 
+        bypassed_legacy_ids: List[int] = []
+        if decision == "APPROVED" and legacy_pending_pods:
+            for lp in legacy_pending_pods:
+                bypassed_legacy_ids.append(int(lp.approval_id))
+                lp.comments = (
+                    lp.comments or "Superseded: POD_LEAD approval dependency removed; approved by manager/admin."
+                )
+
         new_eff_status, _, _, _, _, _, _ = _derive_approval_round_state(
             approvals, notes, run.status
         )
@@ -896,6 +958,20 @@ def _apply_approval_decision(
         if decision == "REJECTED":
             updated_notes["last_rejection_reason"] = clean_comment
         run.notes = json.dumps(updated_notes, default=_json_default)
+
+        after_payload = {
+            "approval_id": int(target_slot.approval_id),
+            "submission_round": cur_round,
+            "approval_role": target_slot.approval_role,
+            "pod_id": target_slot.pod_id,
+            "decision": decision,
+            "approval_status": new_eff_status,
+            "actor_user_id": current_user.user_id,
+            "actor_role": current_user.role,
+            "decided_at": now_utc.isoformat(),
+        }
+        if bypassed_legacy_ids:
+            after_payload["bypassed_legacy_pod_pending_ids"] = bypassed_legacy_ids
 
         db.add(
             RosterChangeLog(
@@ -914,17 +990,7 @@ def _apply_approval_decision(
                     "decision": prev_decision,
                     "approval_status": eff_status,
                 },
-                after_data={
-                    "approval_id": int(target_slot.approval_id),
-                    "submission_round": cur_round,
-                    "approval_role": target_slot.approval_role,
-                    "pod_id": target_slot.pod_id,
-                    "decision": decision,
-                    "approval_status": new_eff_status,
-                    "actor_user_id": current_user.user_id,
-                    "actor_role": current_user.role,
-                    "decided_at": now_utc.isoformat(),
-                },
+                after_data=after_payload,
                 reason=clean_comment,
             )
         )
@@ -1049,7 +1115,9 @@ def publish_roster_run(
             )
 
         notes, _ = _safe_parse_notes(run.notes)
-        blockers = _collect_static_blockers(db, run, notes)
+        blockers = _collect_static_blockers(
+            db, run, notes, allow_cold_start_ack=request.acknowledge_missing_prior_history
+        )
         if blockers:
             raise RosterApprovalValidationError(
                 "ROSTER_NOT_PUBLISHABLE",
@@ -1059,7 +1127,7 @@ def publish_roster_run(
             )
 
         approvals = _fetch_run_approvals(db, roster_run_id)
-        eff_status, cur_round, round_rows, _, _, pend_pods, ops_decision = (
+        eff_status, cur_round, round_rows, _, _, _, ops_decision = (
             _derive_approval_round_state(approvals, notes, run.status)
         )
         if cur_round == 0:
@@ -1075,10 +1143,8 @@ def publish_roster_run(
                 pending_reasons.append(f"Submission round {cur_round} is REJECTED.")
             if eff_status == "INVALIDATED":
                 pending_reasons.append("Approvals were invalidated by a manual edit; resubmit and re-approve.")
-            if pend_pods > 0:
-                pending_reasons.append(f"{pend_pods} pod-level approval(s) remain PENDING.")
             if ops_decision != "APPROVED":
-                pending_reasons.append("Operations Manager final approval is PENDING.")
+                pending_reasons.append("Manager approval (OPERATIONS_MANAGER / ADMIN) is PENDING.")
             raise RosterApprovalValidationError(
                 "REQUIRED_APPROVALS_INCOMPLETE",
                 f"Cannot publish roster run {roster_run_id}: {'; '.join(pending_reasons)}",
@@ -1087,10 +1153,10 @@ def publish_roster_run(
             )
 
         # Live independent validation right before publishing (never trust stale flags alone)
-        live_val_status, live_valid, live_pub, live_errs = _verify_live_independent_validation_for_publish(
+        live_val_status, live_valid, live_pub, live_errs, live_hist_dict = _verify_live_independent_validation_for_publish(
             db=db, run=run, notes=notes
         )
-        if not live_valid or not live_pub or live_errs:
+        if not live_valid or live_errs:
             raise RosterApprovalValidationError(
                 "INDEPENDENT_VALIDATION_FAILED_ON_PUBLISH",
                 (
@@ -1098,7 +1164,27 @@ def publish_roster_run(
                     f"(validation_status={live_val_status})."
                 ),
                 roster_run_id,
-                blockers=live_errs or ["Independent validation did not mark roster publishable."],
+                blockers=live_errs or ["Independent validation did not pass."],
+            )
+
+        live_ack_res = _evaluate_v2_historical_publish_gate(
+            run,
+            notes,
+            hist_dict=live_hist_dict,
+            ack_requested=request.acknowledge_missing_prior_history,
+            ack_reason=request.acknowledgement_reason,
+            current_user=current_user,
+            enforce_existing_or_new_ack=True,
+        )
+        if not live_pub and live_ack_res is None:
+            raise RosterApprovalValidationError(
+                "INDEPENDENT_VALIDATION_FAILED_ON_PUBLISH",
+                (
+                    f"Live independent validation failed before publishing run {roster_run_id} "
+                    f"(validation_status={live_val_status})."
+                ),
+                roster_run_id,
+                blockers=["Independent validation did not mark roster publishable."],
             )
 
         region_code = str(notes.get("region_code") or "IN-MH")
@@ -1168,6 +1254,13 @@ def publish_roster_run(
                 "superseded_run_ids": superseded_ids,
             }
         )
+        if isinstance(live_hist_dict, dict):
+            updated_notes["historical_context_status"] = live_hist_dict
+        if live_ack_res is not None:
+            ack_payload, ack_log = live_ack_res
+            updated_notes["cold_start_acknowledgement"] = ack_payload
+            if ack_log is not None:
+                db.add(ack_log)
         run.notes = json.dumps(updated_notes, default=_json_default)
 
         pub_log = RosterChangeLog(

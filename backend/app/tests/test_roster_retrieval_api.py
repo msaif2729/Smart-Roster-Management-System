@@ -545,8 +545,16 @@ class TestRosterRetrievalAPI(unittest.TestCase):
             self.client.get(f"/api/v1/rosters/runs/{run_id}", headers=self.inactive_headers).status_code, 403
         )
 
-        # 200 for ADMIN, OPERATIONS_MANAGER, and POD_LEAD
-        for headers in (self.admin_headers, self.ops_headers, self.pod_headers):
+        # 403 legacy POD_LEAD account (no longer supported)
+        self.assertEqual(
+            self.client.get("/api/v1/rosters/runs", headers=self.pod_headers).status_code, 403
+        )
+        self.assertEqual(
+            self.client.get(f"/api/v1/rosters/runs/{run_id}", headers=self.pod_headers).status_code, 403
+        )
+
+        # 200 for ADMIN and OPERATIONS_MANAGER
+        for headers in (self.admin_headers, self.ops_headers):
             self.assertEqual(self.client.get("/api/v1/rosters/runs", headers=headers).status_code, 200)
             self.assertEqual(
                 self.client.get(f"/api/v1/rosters/runs/{run_id}", headers=headers).status_code, 200

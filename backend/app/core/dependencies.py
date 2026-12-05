@@ -9,13 +9,16 @@ from app.models.auth import AppUser
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl=f"{settings.API_V1_STR}/auth/login")
 
 
+SUPPORTED_ROLES = ["ADMIN", "OPERATIONS_MANAGER"]
+
+
 def get_current_user(
     token: str = Depends(oauth2_scheme),
     db: Session = Depends(get_db)
 ) -> AppUser:
     """
     Retrieve and validate the currently authenticated user from JWT.
-    Enforces active user policy: Inactive users cannot authenticate.
+    Enforces active user policy and supported application roles.
     """
     credentials_exception = HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
@@ -41,6 +44,13 @@ def get_current_user(
             detail="Inactive user account. Contact administrator."
         )
 
+    # Policy Check: Unsupported roles (e.g., legacy POD_LEAD accounts) cannot access endpoints
+    if user.role not in SUPPORTED_ROLES:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"Account role '{user.role}' is not supported. Contact administrator."
+        )
+
     return user
 
 
@@ -59,6 +69,6 @@ def require_role(allowed_roles: list[str]):
 
 
 # Standardized centralized role dependencies
-require_write_access = require_role(["ADMIN", "OPERATIONS_MANAGER"])
+require_write_access = require_role(list(SUPPORTED_ROLES))
 require_admin_access = require_role(["ADMIN"])
-require_read_access = require_role(["ADMIN", "OPERATIONS_MANAGER", "POD_LEAD"])
+require_read_access = require_role(list(SUPPORTED_ROLES))

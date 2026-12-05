@@ -77,7 +77,7 @@ class TestSchedulingRBAC(unittest.TestCase):
             res = self.client.post(ep, json=body)
             self.assertEqual(res.status_code, 401, f"Endpoint {ep} should reject unauthenticated write with 401")
 
-    def test_03_pod_lead_can_read_all_scheduling_endpoints(self):
+    def test_03_pod_lead_rejected_and_supported_roles_can_read_scheduling_endpoints(self):
         endpoints = [
             "/api/v1/working-rules",
             "/api/v1/coverage-requirements",
@@ -91,8 +91,12 @@ class TestSchedulingRBAC(unittest.TestCase):
             "/api/v1/employee-capacity"
         ]
         for ep in endpoints:
-            res = self.client.get(ep, headers=self.pod_lead_headers)
-            self.assertEqual(res.status_code, 200, f"Endpoint {ep} should allow POD_LEAD read with 200")
+            res_pod = self.client.get(ep, headers=self.pod_lead_headers)
+            self.assertEqual(res_pod.status_code, 403, f"Endpoint {ep} must reject legacy POD_LEAD with 403")
+            res_ops = self.client.get(ep, headers=self.ops_headers)
+            self.assertEqual(res_ops.status_code, 200, f"Endpoint {ep} should allow OPERATIONS_MANAGER read with 200")
+            res_admin = self.client.get(ep, headers=self.admin_headers)
+            self.assertEqual(res_admin.status_code, 200, f"Endpoint {ep} should allow ADMIN read with 200")
 
     def test_04_pod_lead_write_requests_return_403(self):
         post_endpoints = [

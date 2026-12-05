@@ -67,6 +67,7 @@ class V2ValidationResult:
     warning_count: int
     info_count: int
     publishability_reason: str
+    historical_status: str = "COMPLETE"  # COMPLETE, COLD_START_MISSING, PARTIAL_MISSING
     issues: List[ValidationIssue] = field(default_factory=list)
     verified_preference_outcomes: List[V2PreferenceOutcome] = field(default_factory=list)
     verified_weekly_capacity_limits_minutes: Dict[Tuple[str, int, int], int] = field(default_factory=dict)
@@ -1129,13 +1130,27 @@ def validate_v2_roster_solution(
             is_blocking=False,
         )
 
-    has_missing_history = any(i.code in historical_codes for i in issues)
+    issue_codes = {i.code for i in issues}
+    has_partial_missing = bool(
+        {"PARTIAL_HISTORICAL_REST_DATA_MISSING", "PARTIAL_HISTORICAL_CAPACITY_DATA_MISSING"} & issue_codes
+    )
+    has_cold_start_missing = bool(
+        {"HISTORICAL_REST_DATA_MISSING", "HISTORICAL_CAPACITY_DATA_MISSING"} & issue_codes
+    )
+    if has_partial_missing or (data.published_prior_run_id is not None and bool(data.missing_day_0_employees)):
+        historical_status = "PARTIAL_MISSING"
+    elif has_cold_start_missing:
+        historical_status = "COLD_START_MISSING"
+    else:
+        historical_status = "COMPLETE"
+
+    has_missing_history = (historical_status != "COMPLETE")
     error_count = sum(1 for i in issues if i.is_blocking)
     warning_count = sum(1 for i in issues if not i.is_blocking and i.severity == "WARNING")
     info_count = sum(1 for i in issues if not i.is_blocking and i.severity == "INFO")
 
     is_valid = error_count == 0 and solve_result.has_solution and solve_result.status in _SOLUTION_STATUSES
-    is_publishable = is_valid and solve_result.mode == "STRICT"
+    is_publishable = is_valid and solve_result.mode == "STRICT" and historical_status == "COMPLETE"
 
     if not is_valid:
         val_status = "FAILED"
@@ -1143,12 +1158,18 @@ def validate_v2_roster_solution(
     elif solve_result.mode == "DIAGNOSTIC":
         val_status = "PASSED_WITH_WARNINGS"
         reason = "DIAGNOSTIC mode rosters are never publishable, even when zero shortages occur."
-    elif has_missing_history:
+    elif historical_status == "PARTIAL_MISSING":
         val_status = "PASSED_WITH_WARNINGS"
         reason = (
-            "Independent V2 validation passed for current-month STRICT rules with boundary-check warnings "
-            "(previous-month history is missing or incomplete; Day 1 shift rest and opening boundary-week "
-            "capacity/weekly-offs could not be fully verified); eligible for publishing with warning."
+            "Independent V2 validation passed current-month STRICT rules with warnings, but publishing is blocked "
+            "because previous-month history is partially missing for active employees."
+        )
+    elif historical_status == "COLD_START_MISSING":
+        val_status = "PASSED_WITH_WARNINGS"
+        reason = (
+            "Independent V2 validation passed current-month STRICT rules with warnings (cold start: previous-month "
+            "roster does not exist; boundary checks could not be verified). Publishing requires an explicit, "
+            "auditable ADMIN or OPERATIONS_MANAGER acknowledgement."
         )
     elif warning_count > 0:
         val_status = "PASSED_WITH_WARNINGS"
@@ -1166,6 +1187,7 @@ def validate_v2_roster_solution(
         warning_count=warning_count,
         info_count=info_count,
         publishability_reason=reason,
+        historical_status=historical_status,
         issues=issues,
         verified_preference_outcomes=verified_prefs,
         verified_weekly_capacity_limits_minutes=verified_caps,

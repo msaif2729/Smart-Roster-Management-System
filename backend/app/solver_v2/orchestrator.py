@@ -157,13 +157,15 @@ def validate_v2_persistable(
     mapped: MappedRosterResult,
     *,
     allow_infeasible_audit: bool = False,
+    allow_unpublishable_missing_history: bool = False,
 ) -> None:
     """Enforce persistence safety gates before touching PostgreSQL.
 
     - Never allow automatic publishing (recommended_run_status must not be PUBLISHED).
     - Reject any OPTIMAL/FEASIBLE candidate unless independent validation succeeded.
-    - Reject any invalid or non-publishable STRICT result (unless ``allow_infeasible_audit=True``
-      for a conflict-only INFEASIBLE audit run containing zero schedules and zero allocations).
+    - Reject any invalid or unvalidated STRICT result (allowing valid STRICT
+      generation under missing/partial prior-month history when ``allow_unpublishable_missing_history=True``
+      so generation stays available while publishing remains blocked).
     """
     if mapped.recommended_run_status == "PUBLISHED":
         raise V2InvalidRosterPersistenceError("V2 persistence never allows auto-publishing rosters.")
@@ -186,7 +188,13 @@ def validate_v2_persistable(
             and not mapped.day_schedules
             and not mapped.assignments
         )
-        if not is_conflict_only_infeasible:
+        is_valid_unpublishable_history = (
+            allow_unpublishable_missing_history
+            and mapped.is_valid
+            and mapped.independent_validation_completed
+            and mapped.recommended_run_status in {"OPTIMAL", "FEASIBLE"}
+        )
+        if not is_conflict_only_infeasible and not is_valid_unpublishable_history:
             if not mapped.is_valid or not mapped.is_publishable:
                 raise V2InvalidRosterPersistenceError(
                     "Refusing to persist invalid or non-publishable STRICT V2 roster "
@@ -208,9 +216,20 @@ def persist_v2_mapped_roster_run(
     prior_context: Optional[Dict[str, PriorMonthEmployeeContext]] = None,
     extra_notes: Optional[Dict[str, Any]] = None,
     allow_infeasible_audit: bool = False,
+    allow_unpublishable_missing_history: bool = False,
 ) -> RosterRun:
     """Validate persistence safety gates, then persist atomically with solver_engine='v2'."""
-    validate_v2_persistable(mapped, allow_infeasible_audit=allow_infeasible_audit)
+    hist_meta = (
+        extra_notes.get("historical_context_status")
+        if isinstance(extra_notes, dict) and isinstance(extra_notes.get("historical_context_status"), dict)
+        else {}
+    )
+    inferred_missing_hist = hist_meta.get("historical_status") in {"COLD_START_MISSING", "PARTIAL_MISSING"}
+    validate_v2_persistable(
+        mapped,
+        allow_infeasible_audit=allow_infeasible_audit,
+        allow_unpublishable_missing_history=allow_unpublishable_missing_history or inferred_missing_hist,
+    )
     return persist_mapped_roster_run(
         db=db,
         mapped=mapped,
@@ -325,6 +344,9 @@ def generate_v2_roster_workflow(
         prior_context=prior_context,
         extra_notes=extra_notes,
         allow_infeasible_audit=persist_infeasible_audit,
+        allow_unpublishable_missing_history=(
+            validation_result.historical_status in {"COLD_START_MISSING", "PARTIAL_MISSING"}
+        ),
     )
 
     reason_lookup: Dict[Tuple[str, Optional[date]], str] = {}

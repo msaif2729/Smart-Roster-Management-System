@@ -11,6 +11,7 @@ from sqlalchemy import func
 from app.db.session import SessionLocal
 from app.models.auth import AppUser
 from app.core.security import hash_password
+from app.core.dependencies import SUPPORTED_ROLES
 
 
 def cmd_create_admin(args):
@@ -106,8 +107,11 @@ def cmd_create_user(args):
     email = args.email.strip().lower()
     role = args.role.strip().upper()
 
-    if role not in ["ADMIN", "OPERATIONS_MANAGER", "POD_LEAD"]:
-        print(f"[ERROR] Invalid role '{role}'. Must be ADMIN, OPERATIONS_MANAGER, or POD_LEAD.", file=sys.stderr)
+    if role not in SUPPORTED_ROLES:
+        print(
+            f"[ERROR] Invalid role '{role}'. Must be one of: {', '.join(SUPPORTED_ROLES)}.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
     password = args.password
@@ -161,7 +165,7 @@ def main():
     p_user = subparsers.add_parser("create-user", help="Create an application user")
     p_user.add_argument("--username", required=True, help="Username")
     p_user.add_argument("--email", required=True, help="Email address")
-    p_user.add_argument("--role", required=True, choices=["ADMIN", "OPERATIONS_MANAGER", "POD_LEAD"], help="User role")
+    p_user.add_argument("--role", required=True, choices=list(SUPPORTED_ROLES), help="User role")
     p_user.add_argument("--employee-id", help="Linked employee ID (optional)")
     p_user.add_argument("--password", help="Password (prompted securely if omitted)")
 

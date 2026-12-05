@@ -378,6 +378,7 @@ class HistoricalContextStatusResponse(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
+    historical_status: str = "COMPLETE"  # COMPLETE, COLD_START_MISSING, PARTIAL_MISSING
     has_published_prior_month: bool = False
     prior_month: Optional[date] = None
     published_prior_run_id: Optional[int] = None
@@ -385,6 +386,12 @@ class HistoricalContextStatusResponse(BaseModel):
     employees_missing_history_count: int = 0
     boundary_checks_fully_verified: bool = False
     unverified_checks: List[str] = Field(default_factory=list)
+    requires_cold_start_acknowledgement: bool = False
+    cold_start_acknowledged: bool = False
+    acknowledged_by: Optional[str] = None
+    acknowledged_by_role: Optional[str] = None
+    acknowledged_at: Optional[datetime] = None
+    acknowledgement_reason: Optional[str] = None
     summary: str = ""
 
 
@@ -756,6 +763,8 @@ class RosterSubmitApprovalRequest(BaseModel):
     """Request payload to submit an eligible STRICT roster run for approval."""
 
     notes: Optional[str] = Field(default=None, max_length=1000)
+    acknowledge_missing_prior_history: bool = False
+    acknowledgement_reason: Optional[str] = Field(default=None, max_length=1000)
 
 
 class RosterApproveRequest(BaseModel):
@@ -784,6 +793,8 @@ class RosterPublishRequest(BaseModel):
     """Request payload to publish a fully approved roster run atomically."""
 
     notes: Optional[str] = Field(default=None, max_length=1000)
+    acknowledge_missing_prior_history: bool = False
+    acknowledgement_reason: Optional[str] = Field(default=None, max_length=1000)
 
 
 class RosterApprovalRecordResponse(BaseModel):

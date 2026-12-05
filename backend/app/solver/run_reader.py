@@ -68,6 +68,24 @@ def _safe_parse_notes(raw_notes: Optional[str]) -> Tuple[Dict[str, Any], Optiona
     return parsed, None
 
 
+def _merge_ack_into_historical_status(
+    hist_dict: Dict[str, Any],
+    notes: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Overlay audited cold-start acknowledgement metadata without altering boundary verification flags."""
+    merged = dict(hist_dict)
+    ack = notes.get("cold_start_acknowledgement")
+    if isinstance(ack, dict) and ack.get("acknowledged") is True:
+        merged["cold_start_acknowledged"] = True
+        merged["acknowledged_by"] = ack.get("acknowledged_by")
+        merged["acknowledged_by_role"] = ack.get("acknowledged_by_role")
+        merged["acknowledged_at"] = ack.get("acknowledged_at")
+        merged["acknowledgement_reason"] = ack.get("acknowledgement_reason")
+    else:
+        merged.setdefault("cold_start_acknowledged", False)
+    return merged
+
+
 def _derive_validation_and_publishability(
     run: RosterRun,
     notes: Dict[str, Any],
@@ -82,6 +100,12 @@ def _derive_validation_and_publishability(
 
     # Never report failed/infeasible runs as valid, and never trust publishability without completed STRICT validation
     is_valid = raw_valid and raw_indep and run.status not in {"INFEASIBLE", "FAILED"}
+    is_v2 = str(notes.get("solver_engine") or "v1") == "v2"
+    hc = notes.get("historical_context_status") if isinstance(notes.get("historical_context_status"), dict) else {}
+    hist_state = str(hc.get("historical_status") or "COMPLETE")
+    ack = notes.get("cold_start_acknowledgement") if isinstance(notes.get("cold_start_acknowledgement"), dict) else {}
+    cold_start_ack_ok = bool(ack.get("acknowledged") is True)
+
     if run.mode == "DIAGNOSTIC":
         is_publishable = False
         reason = str(notes.get("publishability_reason") or "Diagnostic rosters are never publishable.")
@@ -91,7 +115,32 @@ def _derive_validation_and_publishability(
             notes.get("publishability_reason")
             or "Independent roster validation metadata missing; roster cannot be published."
         )
-    elif not is_valid or not raw_pub or run.status not in {"OPTIMAL", "FEASIBLE", "PUBLISHED"}:
+    elif not is_valid or run.status not in {"OPTIMAL", "FEASIBLE", "PUBLISHED"}:
+        is_publishable = False
+        reason = str(
+            notes.get("publishability_reason")
+            or f"Roster status '{run.status}' / validation '{val_status}' is not eligible for publishing."
+        )
+    elif is_v2 and hist_state == "PARTIAL_MISSING":
+        is_publishable = False
+        reason = str(
+            notes.get("publishability_reason")
+            or "Previous-month history is partially missing for active employees; publishing is blocked."
+        )
+    elif is_v2 and hist_state == "COLD_START_MISSING":
+        if cold_start_ack_ok:
+            is_publishable = True
+            reason = (
+                "Current-month STRICT V2 validation passed with warnings; cold-start missing prior-month "
+                "history explicitly acknowledged (boundary checks remain unverified)."
+            )
+        else:
+            is_publishable = False
+            reason = str(
+                notes.get("publishability_reason")
+                or "Cold-start previous-month history missing; explicit ADMIN or OPERATIONS_MANAGER acknowledgement required before publishing."
+            )
+    elif not raw_pub:
         is_publishable = False
         reason = str(
             notes.get("publishability_reason")
@@ -743,7 +792,7 @@ def get_roster_run_detail(db: Session, roster_run_id: int) -> Optional[RosterRun
     if isinstance(notes.get("historical_context_status"), dict):
         try:
             hist_status_resp = HistoricalContextStatusResponse.model_validate(
-                notes["historical_context_status"]
+                _merge_ack_into_historical_status(notes["historical_context_status"], notes)
             )
         except Exception:
             meta_warn = meta_warn or "Saved historical_context_status metadata in notes was malformed."

@@ -265,13 +265,20 @@ class TestReplacementOffsAPI(unittest.TestCase):
                 self.client.get(f"/api/v1/rosters/runs/{run_id}/replacement-offs").status_code,
                 401,
             )
-            # POD_LEAD -> GET 200 (read-only allowed)
-            list_pod = self.client.get(
-                f"/api/v1/rosters/runs/{run_id}/replacement-offs?status=PENDING_MANAGER_SELECTION&employee_id=E001",
-                headers=self.pod_headers,
+            # Legacy POD_LEAD -> GET 403; OPS -> GET 200
+            self.assertEqual(
+                self.client.get(
+                    f"/api/v1/rosters/runs/{run_id}/replacement-offs?status=PENDING_MANAGER_SELECTION&employee_id=E001",
+                    headers=self.pod_headers,
+                ).status_code,
+                403,
             )
-            self.assertEqual(list_pod.status_code, 200, list_pod.text)
-            payload = list_pod.json()
+            list_ops = self.client.get(
+                f"/api/v1/rosters/runs/{run_id}/replacement-offs?status=PENDING_MANAGER_SELECTION&employee_id=E001",
+                headers=self.ops_headers,
+            )
+            self.assertEqual(list_ops.status_code, 200, list_ops.text)
+            payload = list_ops.json()
             self.assertEqual(payload["roster_run_id"], run_id)
             self.assertEqual(payload["total_count"], 1)
             self.assertEqual(payload["pending_count"], 1)

@@ -669,23 +669,38 @@ def _build_historical_context_status(
     missing_hist = max(0, len(emp_ids) - with_hist)
 
     fully_verified = bool(has_prior_run and not unverified_checks and missing_hist == 0)
+    if validation_result is not None and getattr(validation_result, "historical_status", None):
+        historical_status = validation_result.historical_status
+    elif has_prior_run and (unverified_checks or missing_hist > 0):
+        historical_status = "PARTIAL_MISSING"
+    elif not has_prior_run and unverified_checks:
+        historical_status = "COLD_START_MISSING"
+    else:
+        historical_status = "COMPLETE"
+
+    requires_ack = (historical_status == "COLD_START_MISSING")
     if fully_verified:
         summary = (
             f"Verified previous-month history loaded from published run {data.published_prior_run_id}; "
             "Day 1 shift rest and boundary-week checks verified."
         )
-    elif has_prior_run:
+    elif historical_status == "PARTIAL_MISSING":
         summary = (
             f"Published previous-month run {data.published_prior_run_id} loaded, but {missing_hist} active "
-            f"employee(s) lack complete boundary history; unverified checks: {', '.join(unverified_checks)}."
+            f"employee(s) lack complete boundary history; unverified checks: {', '.join(unverified_checks)}. "
+            "Publishing blocked by default."
+        )
+    elif historical_status == "COLD_START_MISSING":
+        summary = (
+            "No published previous-month roster found (cold start); history was not fabricated. "
+            f"Unverified boundary checks: {', '.join(unverified_checks) or 'DAY_1_SHIFT_REST'}. "
+            "Publishing blocked until explicitly acknowledged by ADMIN or OPERATIONS_MANAGER."
         )
     else:
-        summary = (
-            "No published previous-month roster found; history was not fabricated. "
-            f"Unverified boundary checks: {', '.join(unverified_checks) or 'DAY_1_SHIFT_REST'}."
-        )
+        summary = "Historical boundary checks evaluated."
 
     return {
+        "historical_status": historical_status,
         "has_published_prior_month": has_prior_run,
         "prior_month": data.prior_month.isoformat() if data.prior_month else None,
         "published_prior_run_id": data.published_prior_run_id,
@@ -693,6 +708,12 @@ def _build_historical_context_status(
         "employees_missing_history_count": missing_hist,
         "boundary_checks_fully_verified": fully_verified,
         "unverified_checks": unverified_checks,
+        "requires_cold_start_acknowledgement": requires_ack,
+        "cold_start_acknowledged": False,
+        "acknowledged_by": None,
+        "acknowledged_by_role": None,
+        "acknowledged_at": None,
+        "acknowledgement_reason": None,
         "summary": summary,
     }
 

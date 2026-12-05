@@ -198,7 +198,11 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         self.assertIsNone(body["published_at"])
         self.assertEqual(body["recommended_run_status"], "OPTIMAL")
         self.assertTrue(body["is_valid"])
-        self.assertTrue(body["is_publishable"])
+        self.assertEqual(body["validation_status"], "PASSED_WITH_WARNINGS")
+        # Cold-start missing history must block default publishability until explicitly acknowledged
+        self.assertFalse(body["is_publishable"])
+        self.assertTrue(body["historical_context_status"]["requires_cold_start_acknowledgement"])
+        self.assertFalse(body["historical_context_status"]["cold_start_acknowledged"])
         self.assertEqual(len(body["day_schedules"]), 30 * 31)
         self.assertEqual(body["summary"]["backup_assignments"], 0)
         self.assertGreater(len(body["preference_conflicts"]), 0)
@@ -211,18 +215,32 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         self.assertEqual(rep["status"], "PENDING_MANAGER_SELECTION")
         self.assertFalse(rep["auto_approved_comp_off"])
 
-        # Retrieval APIs (accessible by READ roles including POD_LEAD)
-        list_resp = self.client.get("/api/v1/rosters/runs?year=2026&month=12", headers=self.pod_lead_headers)
+        # Retrieval APIs: legacy POD_LEAD must be denied (403), accessible by OPS/ADMIN
+        self.assertEqual(
+            self.client.get("/api/v1/rosters/runs?year=2026&month=12", headers=self.pod_lead_headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get(f"/api/v1/rosters/runs/{run_id}", headers=self.pod_lead_headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get(f"/api/v1/rosters/runs/{run_id}/replacement-offs", headers=self.pod_lead_headers).status_code,
+            403,
+        )
+
+        list_resp = self.client.get("/api/v1/rosters/runs?year=2026&month=12", headers=self.ops_headers)
         self.assertEqual(list_resp.status_code, 200)
         list_item = next(i for i in list_resp.json()["items"] if i["roster_run_id"] == run_id)
         self.assertEqual(list_item["solver_engine"], "v2")
-        self.assertTrue(list_item["is_publishable"])
+        self.assertFalse(list_item["is_publishable"])
         self.assertEqual(list_item["pending_replacement_offs_count"], 1)
 
-        detail_resp = self.client.get(f"/api/v1/rosters/runs/{run_id}", headers=self.pod_lead_headers)
+        detail_resp = self.client.get(f"/api/v1/rosters/runs/{run_id}", headers=self.ops_headers)
         self.assertEqual(detail_resp.status_code, 200)
         detail = detail_resp.json()
         self.assertEqual(detail["solver_engine"], "v2")
+        self.assertFalse(detail["is_publishable"])
         self.assertEqual(detail["summary"]["total_day_schedules"], 30 * 31)
         self.assertGreater(len(detail["preference_conflicts"]), 0)
         self.assertGreater(len(detail["preference_outcomes"]), 0)
@@ -231,14 +249,22 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         self.assertIsNotNone(detail["historical_context_status"])
 
         rep_list_resp = self.client.get(
-            f"/api/v1/rosters/runs/{run_id}/replacement-offs", headers=self.pod_lead_headers
+            f"/api/v1/rosters/runs/{run_id}/replacement-offs", headers=self.ops_headers
         )
         self.assertEqual(rep_list_resp.status_code, 200)
         self.assertEqual(rep_list_resp.json()["pending_count"], 1)
         ob_id = rep_list_resp.json()["items"][0]["obligation_id"]
         self.assertGreater(len(rep_list_resp.json()["items"][0]["eligible_candidate_dates"]), 0)
 
-        # POD_LEAD write actions must be denied cleanly (403)
+        # POD_LEAD write and approval/rejection actions must ALL be denied cleanly (403)
+        self.assertEqual(
+            self.client.put(
+                f"/api/v1/rosters/runs/{run_id}/overrides",
+                json={"edits": [{"edit_type": "SHIFT", "employee_id": "E001", "work_date": "2026-12-01", "shift_id": "SH001"}]},
+                headers=self.pod_lead_headers,
+            ).status_code,
+            403,
+        )
         self.assertEqual(
             self.client.post(
                 f"/api/v1/rosters/runs/{run_id}/replacement-offs/{ob_id}/select",
@@ -249,6 +275,18 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         )
         self.assertEqual(
             self.client.post(f"/api/v1/rosters/runs/{run_id}/approvals/submit", headers=self.pod_lead_headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(f"/api/v1/rosters/runs/{run_id}/approvals/approve", headers=self.pod_lead_headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/rosters/runs/{run_id}/approvals/reject",
+                json={"reason": "Unauthorized pod lead reject"},
+                headers=self.pod_lead_headers,
+            ).status_code,
             403,
         )
         self.assertEqual(
@@ -279,8 +317,8 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         self.assertEqual(len(self.db.execute(select(CompOff)).all()), len(comp_off_before))
 
     def test_03_historical_context_missing_partial_and_verified_prior_month(self) -> None:
-        """Missing prior month discloses unverified checks cleanly; verified prior month achieves PASSED."""
-        # 1. Missing prior month (no published 2026-11 in DB) -> must not crash, must NOT claim PASSED
+        """Missing prior month requires auditable ack; partial history blocks publish; complete history passes cleanly."""
+        # 1. Missing prior month (no published 2026-11 in DB) -> generation works, NOT publishable by default
         res_no_hist = self.client.post(
             "/api/v1/rosters/generate",
             json={"year": 2026, "month": 12, "mode": "STRICT", "solver_engine": "v2"},
@@ -288,22 +326,83 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         )
         self.assertEqual(res_no_hist.status_code, 200)
         b_nh = res_no_hist.json()
-        self._created_run_ids.append(b_nh["roster_run_id"])
+        dec_cold_id = b_nh["roster_run_id"]
+        self._created_run_ids.append(dec_cold_id)
 
         self.assertEqual(b_nh["validation_status"], "PASSED_WITH_WARNINGS")
         self.assertTrue(b_nh["is_valid"])
-        self.assertTrue(b_nh["is_publishable"])
-        self.assertIn("previous-month history", b_nh["publishability_reason"].lower())
+        self.assertFalse(b_nh["is_publishable"])
+        self.assertIn("cold start", b_nh["publishability_reason"].lower())
         warn_codes = {w["conflict_code"] for w in b_nh["warnings"]}
         self.assertIn("HISTORICAL_REST_DATA_MISSING", warn_codes)
         self.assertIn("HISTORICAL_CAPACITY_DATA_MISSING", warn_codes)
         hc_nh = b_nh["historical_context_status"]
+        self.assertEqual(hc_nh["historical_status"], "COLD_START_MISSING")
         self.assertFalse(hc_nh["has_published_prior_month"])
         self.assertFalse(hc_nh["boundary_checks_fully_verified"])
+        self.assertTrue(hc_nh["requires_cold_start_acknowledgement"])
+        self.assertFalse(hc_nh["cold_start_acknowledged"])
         self.assertIn("DAY_1_SHIFT_REST", hc_nh["unverified_checks"])
         self.assertIn("BOUNDARY_WEEK_CAPACITY", hc_nh["unverified_checks"])
 
-        # 2. Publish 2026-11 V2 run cleanly, then generate 2026-12 -> full boundary verification -> PASSED!
+        # Unacknowledged cold-start roster CANNOT be submitted or published
+        self.assertEqual(
+            self.client.post(f"/api/v1/rosters/runs/{dec_cold_id}/approvals/submit", headers=self.ops_headers).status_code,
+            422,
+        )
+        # Blank acknowledgement reason rejected -> 422; POD_LEAD -> 403
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/rosters/runs/{dec_cold_id}/approvals/submit",
+                json={"acknowledge_missing_prior_history": True, "acknowledgement_reason": "   "},
+                headers=self.ops_headers,
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/rosters/runs/{dec_cold_id}/approvals/submit",
+                json={"acknowledge_missing_prior_history": True, "acknowledgement_reason": "Attempt by pod lead"},
+                headers=self.pod_lead_headers,
+            ).status_code,
+            403,
+        )
+
+        # Authorized ADMIN explicit acknowledgement permits submit/approve/publish, creates audit log,
+        # and NEVER alters validation_status or boundary_checks_fully_verified!
+        sub_ack = self.client.post(
+            f"/api/v1/rosters/runs/{dec_cold_id}/approvals/submit",
+            json={
+                "acknowledge_missing_prior_history": True,
+                "acknowledgement_reason": "Initial cold-start rollout reviewed by Admin",
+            },
+            headers=self.admin_headers,
+        )
+        self.assertEqual(sub_ack.status_code, 200, sub_ack.text)
+        ack_detail = sub_ack.json()["roster_detail"]
+        self.assertEqual(ack_detail["validation_status"], "PASSED_WITH_WARNINGS")
+        self.assertFalse(ack_detail["historical_context_status"]["boundary_checks_fully_verified"])
+        self.assertTrue(ack_detail["historical_context_status"]["cold_start_acknowledged"])
+        self.assertEqual(ack_detail["historical_context_status"]["acknowledged_by"], "admin")
+
+        ack_logs = self.db.scalars(
+            select(RosterChangeLog).filter(
+                RosterChangeLog.roster_run_id == dec_cold_id,
+                RosterChangeLog.entity_type == "HISTORICAL_CONTEXT_ACK",
+            )
+        ).all()
+        self.assertEqual(len(ack_logs), 1)
+        self.assertEqual(ack_logs[0].after_data["boundary_checks_fully_verified"], False)
+
+        # Complete cold-start publish via ADMIN (no POD_LEAD needed) and verify warnings remain
+        pub_cold = self._approve_and_publish_run(dec_cold_id, already_submitted=True, actor_headers=self.admin_headers)
+        self.assertEqual(pub_cold["status"], "PUBLISHED")
+        self.assertEqual(pub_cold["validation_status"], "PASSED_WITH_WARNINGS")
+        post_pub_detail = self.client.get(f"/api/v1/rosters/runs/{dec_cold_id}", headers=self.ops_headers).json()
+        self.assertFalse(post_pub_detail["historical_context_status"]["boundary_checks_fully_verified"])
+        self.assertGreater(len(post_pub_detail["warnings"]), 0)
+
+        # 2. Publish 2026-11 V2 run cleanly, then generate 2026-12 -> full boundary verification -> PASSED & normal publish!
         res_nov = self.client.post(
             "/api/v1/rosters/generate",
             json={"year": 2026, "month": 11, "mode": "STRICT", "solver_engine": "v2"},
@@ -312,9 +411,13 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         self.assertEqual(res_nov.status_code, 200)
         nov_id = res_nov.json()["roster_run_id"]
         self._created_run_ids.append(nov_id)
-
-        # Submit, approve all pods, final approve, publish Nov 2026 cleanly through API
-        self._approve_and_publish_run(nov_id)
+        self._approve_and_publish_run(
+            nov_id,
+            submit_json={
+                "acknowledge_missing_prior_history": True,
+                "acknowledgement_reason": "Nov 2026 cold-start baseline approved",
+            },
+        )
 
         res_with_hist = self.client.post(
             "/api/v1/rosters/generate",
@@ -327,12 +430,16 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         self.assertEqual(b_wh["validation_status"], "PASSED")
         self.assertTrue(b_wh["is_publishable"])
         hc_wh = b_wh["historical_context_status"]
+        self.assertEqual(hc_wh["historical_status"], "COMPLETE")
         self.assertTrue(hc_wh["has_published_prior_month"])
         self.assertEqual(hc_wh["published_prior_run_id"], nov_id)
         self.assertTrue(hc_wh["boundary_checks_fully_verified"])
         self.assertEqual(hc_wh["unverified_checks"], [])
+        pub_wh = self._approve_and_publish_run(b_wh["roster_run_id"])
+        self.assertEqual(pub_wh["status"], "PUBLISHED")
+        self.assertEqual(pub_wh["validation_status"], "PASSED")
 
-        # 3. Partial prior history: remove Nov 30 schedule for E030 without fabricating -> warns cleanly
+        # 3. Partial prior history: remove Nov 30 schedule for E030 without fabricating -> warns cleanly & BLOCKS publishing
         self.db.execute(
             delete(RosterDaySchedule).filter(
                 RosterDaySchedule.roster_run_id == nov_id,
@@ -349,14 +456,37 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         )
         self.assertEqual(res_partial.status_code, 200)
         b_pt = res_partial.json()
-        self._created_run_ids.append(b_pt["roster_run_id"])
+        part_id = b_pt["roster_run_id"]
+        self._created_run_ids.append(part_id)
         self.assertEqual(b_pt["validation_status"], "PASSED_WITH_WARNINGS")
+        self.assertFalse(b_pt["is_publishable"])
         pt_warn_codes = {w["conflict_code"] for w in b_pt["warnings"]}
         self.assertIn("PARTIAL_HISTORICAL_REST_DATA_MISSING", pt_warn_codes)
+        self.assertEqual(b_pt["historical_context_status"]["historical_status"], "PARTIAL_MISSING")
         self.assertFalse(b_pt["historical_context_status"]["boundary_checks_fully_verified"])
 
-    def test_04_v2_replacement_offs_manual_overrides_and_approval_publishing_lifecycle(self) -> None:
-        """Generated V2 run supports replacement-off selection, valid/invalid overrides, pod+ops approvals, and publish."""
+        # Partial missing history CANNOT be submitted or bypassed with cold-start ack!
+        self.assertEqual(
+            self.client.post(f"/api/v1/rosters/runs/{part_id}/approvals/submit", headers=self.ops_headers).status_code,
+            422,
+        )
+        sub_pt_ack = self.client.post(
+            f"/api/v1/rosters/runs/{part_id}/approvals/submit",
+            json={"acknowledge_missing_prior_history": True, "acknowledgement_reason": "Try bypass partial"},
+            headers=self.admin_headers,
+        )
+        self.assertEqual(sub_pt_ack.status_code, 422)
+        self.assertEqual(
+            self.client.post(
+                f"/api/v1/rosters/runs/{part_id}/publish",
+                json={"acknowledge_missing_prior_history": True, "acknowledgement_reason": "Try bypass partial"},
+                headers=self.admin_headers,
+            ).status_code,
+            422,
+        )
+
+    def test_04_v2_replacement_offs_manual_overrides_and_admin_ops_approvals_with_legacy_pods(self) -> None:
+        """V2 supports replacement-offs, overrides, ADMIN/OPS approvals (no POD_LEAD), and legacy pending POD_LEAD rows."""
         comp_off_before = self.db.execute(select(CompOff)).all()
         res = self.client.post(
             "/api/v1/rosters/generate",
@@ -392,9 +522,8 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         self.assertEqual(sel_body["obligation"]["selected_replacement_date"], elig_dates[0])
         self.assertEqual(sel_body["pending_replacement_offs_count"], 0)
         self.assertTrue(sel_body["is_valid"])
-        self.assertTrue(sel_body["is_publishable"])
 
-        # 2. Invalid manual override (e.g. force E001 APPROVED LEAVE date into WORK or break shift) must reject 422 cleanly
+        # 2. Invalid manual override rejected 422 cleanly
         detail = self.client.get(f"/api/v1/rosters/runs/{run_id}", headers=self.ops_headers).json()
         self.assertEqual(detail["solver_engine"], "v2")
         leave_cell = next((s for s in detail["day_schedules"] if s["status"] == "LEAVE"), None)
@@ -418,7 +547,6 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
             self.assertEqual(bad_edit.status_code, 422, bad_edit.text)
 
         # 3. Valid manual override: adjust shift on a WORK day -> 200 & preserves solver_engine="v2"
-        detail = self.client.get(f"/api/v1/rosters/runs/{run_id}", headers=self.ops_headers).json()
         by_emp_date = {(s["employee_id"], s["work_date"]): s for s in detail["day_schedules"]}
         work_cell = None
         new_shift_id = None
@@ -434,7 +562,6 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
                     new_shift_id = "SH002"
                     break
             elif s["shift_id"] in {"SH002", "SH003"}:
-                # SH001 (09:00-18:00, 8h net) satisfies >= min_rest against all 3 shifts on next day except SH003->SH001 (11h = 11h exact!)
                 work_cell = s
                 new_shift_id = "SH001"
                 break
@@ -460,36 +587,94 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
         self.assertEqual(edit_body["solver_engine"], "v2")
         self.assertGreaterEqual(edit_body["applied_changes_count"], 1)
         self.assertTrue(edit_body["is_valid"])
-        self.assertTrue(edit_body["is_publishable"])
 
-        # 4. Approval workflow + RBAC + Publishing (explicit publish only)
-        sub = self.client.post(f"/api/v1/rosters/runs/{run_id}/approvals/submit", headers=self.ops_headers)
-        self.assertEqual(sub.status_code, 200, sub.text)
-        self.assertEqual(sub.json()["approval_status"], "PENDING_APPROVAL")
-        self.assertEqual(sub.json()["solver_engine"], "v2")
+        # 4. ADMIN submit -> reject -> resubmit -> legacy pending POD_LEAD row injected -> OPS approves -> ADMIN publishes
+        sub1 = self.client.post(
+            f"/api/v1/rosters/runs/{run_id}/approvals/submit",
+            json={"acknowledge_missing_prior_history": True, "acknowledgement_reason": "Cold-start acknowledged for round 1"},
+            headers=self.admin_headers,
+        )
+        self.assertEqual(sub1.status_code, 200, sub1.text)
+        self.assertEqual(sub1.json()["required_pod_approvals"], 0)
+        self.assertEqual(len(sub1.json()["current_round_approvals"]), 1)
+        self.assertEqual(sub1.json()["current_round_approvals"][0]["approval_role"], "OPERATIONS_MANAGER")
 
-        # Cross-pod POD_LEAD forbidden; own pod allowed; premature OPS approval blocked (409)
+        # POD_LEAD cannot approve or reject -> 403
         self.assertEqual(
-            self.client.post(
-                f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-                json={"pod_id": "POD02"},
-                headers=self.pod_lead_headers,
-            ).status_code,
+            self.client.post(f"/api/v1/rosters/runs/{run_id}/approvals/approve", json={}, headers=self.pod_lead_headers).status_code,
             403,
         )
         self.assertEqual(
-            self.client.post(
-                f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-                json={},
-                headers=self.ops_headers,
-            ).status_code,
-            409,
+            self.client.post(f"/api/v1/rosters/runs/{run_id}/approvals/reject", json={"reason": "No pod reject"}, headers=self.pod_lead_headers).status_code,
+            403,
         )
 
-        pub_body = self._approve_and_publish_run(run_id, already_submitted=True)
+        # ADMIN can reject cleanly
+        rej1 = self.client.post(
+            f"/api/v1/rosters/runs/{run_id}/approvals/reject",
+            json={"reason": "Admin requests round 2 verification"},
+            headers=self.admin_headers,
+        )
+        self.assertEqual(rej1.status_code, 200, rej1.text)
+        self.assertEqual(rej1.json()["approval_status"], "REJECTED")
+
+        # OPERATIONS_MANAGER resubmits round 2
+        sub2 = self.client.post(
+            f"/api/v1/rosters/runs/{run_id}/approvals/submit",
+            json={"acknowledge_missing_prior_history": True, "acknowledgement_reason": "Round 2 cold-start confirmed"},
+            headers=self.ops_headers,
+        )
+        self.assertEqual(sub2.status_code, 200, sub2.text)
+        self.assertEqual(sub2.json()["current_submission_round"], 2)
+
+        # Inject a legacy PENDING POD_LEAD approval row to prove it does NOT block OPS/ADMIN approval or publish
+        legacy_pod_row = RosterApproval(
+            roster_run_id=run_id,
+            pod_id="POD01",
+            submission_round=2,
+            approval_role="POD_LEAD",
+            decision="PENDING",
+        )
+        self.db.add(legacy_pod_row)
+        self.db.commit()
+        self.db.refresh(legacy_pod_row)
+
+        # OPERATIONS_MANAGER approves round 2 directly without POD_LEAD approval
+        ops_app = self.client.post(
+            f"/api/v1/rosters/runs/{run_id}/approvals/approve",
+            json={"comments": "OPS approves directly"},
+            headers=self.ops_headers,
+        )
+        self.assertEqual(ops_app.status_code, 200, ops_app.text)
+        self.assertEqual(ops_app.json()["approval_status"], "APPROVED")
+        self.assertTrue(ops_app.json()["can_publish"])
+
+        # ADMIN publishes atomically (live validation re-run right before publish)
+        pub_resp = self.client.post(
+            f"/api/v1/rosters/runs/{run_id}/publish",
+            json={"notes": "Published by Admin"},
+            headers=self.admin_headers,
+        )
+        self.assertEqual(pub_resp.status_code, 200, pub_resp.text)
+        pub_body = pub_resp.json()
         self.assertEqual(pub_body["status"], "PUBLISHED")
         self.assertEqual(pub_body["solver_engine"], "v2")
+        self.assertEqual(pub_body["validation_status"], "PASSED_WITH_WARNINGS")
         self.assertIsNotNone(pub_body["published_at"])
+
+        # Verify bypassed legacy pod ID was audited
+        hist_logs = self.db.scalars(
+            select(RosterChangeLog).filter(
+                RosterChangeLog.roster_run_id == run_id,
+                RosterChangeLog.entity_type == "ROSTER_APPROVAL",
+            )
+        ).all()
+        self.assertTrue(
+            any(
+                int(legacy_pod_row.approval_id) in (cl.after_data or {}).get("bypassed_legacy_pod_pending_ids", [])
+                for cl in hist_logs
+            )
+        )
 
         # Published V2 run rejects subsequent overrides with 409 ROSTER_ALREADY_PUBLISHED
         post_pub_edit = self.client.put(
@@ -573,35 +758,34 @@ class TestSolverV2Phase5APIDispatchAndLifecycle(unittest.TestCase):
             self.db.execute(text("SELECT count(*) FROM roster_replacement_off_obligations")).scalar_one(), 0
         )
 
-    def _approve_and_publish_run(self, run_id: int, *, already_submitted: bool = False) -> dict:
+    def _approve_and_publish_run(
+        self,
+        run_id: int,
+        *,
+        already_submitted: bool = False,
+        submit_json: dict | None = None,
+        actor_headers: dict | None = None,
+    ) -> dict:
+        hdrs = actor_headers or self.ops_headers
         if not already_submitted:
-            s = self.client.post(f"/api/v1/rosters/runs/{run_id}/approvals/submit", headers=self.ops_headers)
+            s = self.client.post(
+                f"/api/v1/rosters/runs/{run_id}/approvals/submit",
+                json=submit_json or {},
+                headers=hdrs,
+            )
             self.assertEqual(s.status_code, 200, s.text)
-
-        appr_summary = self.client.get(
-            f"/api/v1/rosters/runs/{run_id}/approvals?include_detail=false", headers=self.admin_headers
-        ).json()
-        for row in appr_summary["current_round_approvals"]:
-            if row["approval_role"] == "POD_LEAD" and row["decision"] == "PENDING":
-                hdrs = self.pod_lead_headers if row["pod_id"] == "POD01" else self.admin_headers
-                r_pod = self.client.post(
-                    f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-                    json={"pod_id": row["pod_id"], "comments": "Pod verified"},
-                    headers=hdrs,
-                )
-                self.assertEqual(r_pod.status_code, 200, r_pod.text)
 
         r_ops = self.client.post(
             f"/api/v1/rosters/runs/{run_id}/approvals/approve",
-            json={"comments": "Final ops approval"},
-            headers=self.ops_headers,
+            json={"comments": "Manager approval"},
+            headers=hdrs,
         )
         self.assertEqual(r_ops.status_code, 200, r_ops.text)
 
         r_pub = self.client.post(
             f"/api/v1/rosters/runs/{run_id}/publish",
             json={"notes": "Explicit manager publish"},
-            headers=self.ops_headers,
+            headers=hdrs,
         )
         self.assertEqual(r_pub.status_code, 200, r_pub.text)
         return r_pub.json()

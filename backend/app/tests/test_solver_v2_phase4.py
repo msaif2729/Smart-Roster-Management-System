@@ -133,7 +133,8 @@ class TestSolverV2Phase4MappingAndPersistence(unittest.TestCase):
                     self.assertIsNone(resp.published_at)
                     self.assertEqual(resp.recommended_run_status, "OPTIMAL")
                     self.assertTrue(resp.is_valid)
-                    self.assertTrue(resp.is_publishable)
+                    self.assertFalse(resp.is_publishable)
+                    self.assertEqual(resp.validation_status, "PASSED_WITH_WARNINGS")
 
                     run_row = db.get(RosterRun, resp.roster_run_id)
                     self.assertIsNotNone(run_row)
@@ -198,9 +199,10 @@ class TestSolverV2Phase4MappingAndPersistence(unittest.TestCase):
                     self.assertEqual(len(pref_notes), 10)
                     self.assertTrue(any(p["unsatisfied_reasons"] for p in pref_notes))
 
-                    # Verify compatibility with existing run_reader retrieval contract
+                    # Note: get_roster_run_detail preserves unacknowledged cold-start non-publishability
                     detail = get_roster_run_detail(db, resp.roster_run_id)
                     self.assertEqual(detail.roster_run_id, resp.roster_run_id)
+                    self.assertFalse(detail.is_publishable)
                     self.assertEqual(detail.summary.total_day_schedules, 30 * exp_days)
                     self.assertEqual(detail.summary.pending_replacement_offs_count, 1 if mo == 9 else 2)
 

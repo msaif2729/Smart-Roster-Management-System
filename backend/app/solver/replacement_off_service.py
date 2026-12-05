@@ -1126,6 +1126,7 @@ def select_replacement_off_date(
         )
         if v2_extra_notes:
             updated_notes.update(v2_extra_notes)
+        updated_notes.pop("cold_start_acknowledgement", None)
         if notes.get("approval_status") in {"PENDING_APPROVAL", "APPROVED"}:
             updated_notes["approval_status"] = "INVALIDATED"
             updated_notes["approval_invalidated_at"] = now_utc.isoformat()

@@ -213,10 +213,22 @@ class TestRBACSecurity(unittest.TestCase):
                     res = self.client.delete(path, headers=self.pod_lead_headers)
                 self.assertEqual(res.status_code, 403, f"Failed on {method} {path}: expected 403 got {res.status_code}")
 
-    def test_pod_lead_can_read_master_data(self):
+    def test_pod_lead_cannot_login_or_access_any_endpoints(self):
         """
-        Verify that POD_LEAD can read master data successfully (HTTP 200).
+        Verify that legacy POD_LEAD accounts cannot authenticate via /auth/login
+        and cannot access /auth/me or any read endpoints (HTTP 403).
+        Also verify ADMIN and OPERATIONS_MANAGER can access read endpoints (HTTP 200).
         """
+        res_pod_login = self.client.post(
+            "/api/v1/auth/login",
+            json={"username": "test_pod_lead", "password": "PodLead@123"},
+        )
+        self.assertEqual(res_pod_login.status_code, 403)
+        self.assertIn("no longer supported", res_pod_login.json()["detail"].lower())
+
+        res_pod_me = self.client.get("/api/v1/auth/me", headers=self.pod_lead_headers)
+        self.assertEqual(res_pod_me.status_code, 403)
+
         for read_path in [
             "/api/v1/employees",
             "/api/v1/employees/E001",
@@ -226,8 +238,30 @@ class TestRBACSecurity(unittest.TestCase):
             "/api/v1/assignments",
             "/api/v1/qualifications",
         ]:
-            res = self.client.get(read_path, headers=self.pod_lead_headers)
-            self.assertEqual(res.status_code, 200, f"POD_LEAD failed to read {read_path}")
+            res_pod = self.client.get(read_path, headers=self.pod_lead_headers)
+            self.assertEqual(res_pod.status_code, 403, f"Legacy POD_LEAD should be rejected on {read_path}")
+
+            res_ops = self.client.get(read_path, headers=self.ops_headers)
+            self.assertEqual(res_ops.status_code, 200, f"OPERATIONS_MANAGER failed to read {read_path}")
+
+            res_admin = self.client.get(read_path, headers=self.admin_headers)
+            self.assertEqual(res_admin.status_code, 200, f"ADMIN failed to read {read_path}")
+
+    def test_operations_manager_and_admin_login_succeeds(self):
+        """Verify OPERATIONS_MANAGER and ADMIN authentication and /auth/me work cleanly."""
+        res_ops_login = self.client.post(
+            "/api/v1/auth/login",
+            json={"username": "test_ops_manager", "password": "OpsManager@123"},
+        )
+        self.assertEqual(res_ops_login.status_code, 200, res_ops_login.text)
+        ops_token = res_ops_login.json()["access_token"]
+        res_ops_me = self.client.get("/api/v1/auth/me", headers={"Authorization": f"Bearer {ops_token}"})
+        self.assertEqual(res_ops_me.status_code, 200)
+        self.assertEqual(res_ops_me.json()["role"], "OPERATIONS_MANAGER")
+
+        res_admin_me = self.client.get("/api/v1/auth/me", headers=self.admin_headers)
+        self.assertEqual(res_admin_me.status_code, 200)
+        self.assertEqual(res_admin_me.json()["role"], "ADMIN")
 
     # =========================================================================
     # 3. OPERATIONS_MANAGER PERMISSIONS
@@ -288,25 +322,56 @@ class TestRBACSecurity(unittest.TestCase):
         res_list = self.client.get("/api/v1/users", headers=self.admin_headers)
         self.assertEqual(res_list.status_code, 200)
 
-        # 2. Admin creates a temporary user -> 201
+        # 1b. Reject creating POD_LEAD account or updating role to POD_LEAD
+        from app.api.routes.users import ALLOWED_ROLES
+        self.assertEqual(ALLOWED_ROLES, ["ADMIN", "OPERATIONS_MANAGER"])
+        res_pod_create = self.client.post(
+            "/api/v1/users",
+            json={
+                "username": "rejected_pod_lead",
+                "email": "rejected_pod_lead@datastraw.in",
+                "role": "POD_LEAD",
+                "password": "TempSecure@123",
+            },
+            headers=self.admin_headers,
+        )
+        self.assertEqual(res_pod_create.status_code, 400)
+        self.assertIn("ADMIN, OPERATIONS_MANAGER", res_pod_create.json()["detail"])
+
+        # 2. Admin creates temporary ADMIN & OPERATIONS_MANAGER users -> 201 and login succeeds
         new_user_payload = {
             "username": "test_temp_user",
             "email": "test_temp_user@datastraw.in",
-            "role": "POD_LEAD",
+            "role": "OPERATIONS_MANAGER",
             "password": "TempSecure@123"
         }
         res_create = self.client.post("/api/v1/users", json=new_user_payload, headers=self.admin_headers)
         self.assertEqual(res_create.status_code, 201)
         temp_user_id = res_create.json()["user_id"]
 
-        # 3. Admin updates role of user to OPERATIONS_MANAGER -> 200
+        # Reject updating role to POD_LEAD -> 400
+        res_bad_role = self.client.patch(
+            f"/api/v1/users/{temp_user_id}/role",
+            json={"role": "POD_LEAD"},
+            headers=self.admin_headers,
+        )
+        self.assertEqual(res_bad_role.status_code, 400)
+
+        # 3. Admin updates role of user to ADMIN -> 200 and login works
         res_role = self.client.patch(
             f"/api/v1/users/{temp_user_id}/role",
-            json={"role": "OPERATIONS_MANAGER"},
+            json={"role": "ADMIN"},
             headers=self.admin_headers
         )
         self.assertEqual(res_role.status_code, 200)
-        self.assertEqual(res_role.json()["role"], "OPERATIONS_MANAGER")
+        self.assertEqual(res_role.json()["role"], "ADMIN")
+
+        res_temp_admin_login = self.client.post(
+            "/api/v1/auth/login",
+            json={"username": "test_temp_user", "password": "TempSecure@123"},
+        )
+        self.assertEqual(res_temp_admin_login.status_code, 200)
+        self.assertEqual(res_temp_admin_login.json()["user"]["role"], "ADMIN")
 
         # 4. Admin deactivates user -> 200
         res_status = self.client.patch(
