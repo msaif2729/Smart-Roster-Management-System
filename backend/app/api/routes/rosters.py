@@ -44,6 +44,10 @@ from app.solver.approval_service import (
 )
 from app.solver.model_builder import PreSolverValidationError
 from app.solver.orchestrator import generate_roster_workflow
+from app.solver_v2.orchestrator import (
+    V2InvalidRosterPersistenceError,
+    generate_v2_roster_workflow,
+)
 from app.solver.override_service import (
     RosterImmutableError,
     RosterOverrideValidationError,
@@ -76,8 +80,15 @@ def generate_roster(
     current_user: AppUser = Depends(require_write_access),
     db: Session = Depends(get_db),
 ):
-    """Run Steps 2-7 in sequence, persist atomically in PostgreSQL, and return structured outputs."""
+    """Run selected roster generation pipeline (V1 default or explicit V2), persist atomically, and return outputs."""
     try:
+        if payload.solver_engine == "v2":
+            return generate_v2_roster_workflow(
+                db=db,
+                request=payload,
+                created_by_user_id=current_user.user_id,
+                created_by_employee_id=current_user.employee_id,
+            )
         return generate_roster_workflow(
             db=db,
             request=payload,
@@ -103,6 +114,16 @@ def generate_roster(
                     ValidationIssueResponse.model_validate(i).model_dump(mode="json")
                     for i in exc.validation_result.warnings
                 ],
+            },
+        ) from exc
+    except V2InvalidRosterPersistenceError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_V2_ROSTER_RESULT",
+                "message": str(exc),
+                "is_valid": False,
+                "is_publishable": False,
             },
         ) from exc
     except ValueError as exc:

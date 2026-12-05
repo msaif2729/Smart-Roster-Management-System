@@ -281,6 +281,9 @@ class V2SchedulingInputData:
     ignored_preference_ids: List[str] = field(default_factory=list)
 
     day_0_shifts: Dict[str, HistoricalShiftData] = field(default_factory=dict)
+    published_prior_run_id: Optional[int] = None
+    prior_month: Optional[date] = None
+    missing_day_0_employees: List[str] = field(default_factory=list)
     warnings: List[DataLoaderWarning] = field(default_factory=list)
 
     # Pre-computed daily lookups
@@ -316,6 +319,15 @@ class V2SchedulingInputData:
         if key in self.daily_assignment_type:
             return self.daily_assignment_type[key]
         return "PRIMARY"
+
+    def get_assignment_role_label(
+        self,
+        employee_id: str,
+        d: date,
+        brand_id: str,
+        process_id: str,
+    ) -> str:
+        return self.get_assignment_type(employee_id, d, brand_id, process_id)
 
     def get_rest_hours(self, shift_1_id: str, shift_2_id: str) -> float:
         return self.rest_matrix.get((shift_1_id, shift_2_id), 0.0)
@@ -989,9 +1001,11 @@ def load_v2_scheduling_data(
     # 13. Historical Published Day-0 Shift (Zero Fabrication)
     day_0_date = start_date - timedelta(days=1)
     prev_month_date = date(day_0_date.year, day_0_date.month, 1)
+    container.prior_month = prev_month_date
     published_prev = _select_latest_published_run(session, prev_month_date, region_code=region_code)
 
     if published_prev is not None:
+        container.published_prior_run_id = int(published_prev.roster_run_id)
         rows = session.execute(
             text(
                 "SELECT employee_id, status, shift_id "
@@ -1000,7 +1014,9 @@ def load_v2_scheduling_data(
             ),
             {"run_id": published_prev.roster_run_id, "day_0_date": day_0_date},
         ).fetchall()
+        day_0_present_emps: Set[str] = set()
         for emp_id, status, shift_id in rows:
+            day_0_present_emps.add(emp_id)
             if status == "WORK" and shift_id in container.shifts:
                 s_data = container.shifts[shift_id]
                 container.day_0_shifts[emp_id] = HistoricalShiftData(
@@ -1010,14 +1026,32 @@ def load_v2_scheduling_data(
                     shift_end_time=s_data.end_time,
                     status=status,
                 )
+        missing_day_0 = sorted(eid for eid in container.employees if eid not in day_0_present_emps)
+        container.missing_day_0_employees = missing_day_0
+        if missing_day_0:
+            sample = ", ".join(missing_day_0[:5])
+            suffix = f" (+{len(missing_day_0) - 5} more)" if len(missing_day_0) > 5 else ""
+            container.warnings.append(
+                DataLoaderWarning(
+                    code="PARTIAL_HISTORICAL_REST_DATA_MISSING",
+                    severity="WARNING",
+                    message=(
+                        f"Published previous month ({prev_month_date.strftime('%Y-%m')}, run {published_prev.roster_run_id}) "
+                        f"has no Day 0 ({day_0_date}) schedule for {len(missing_day_0)} active employee(s) ({sample}{suffix}). "
+                        "Day 1 shift rest could not be verified for those employees without fabricating history."
+                    ),
+                )
+            )
     else:
+        container.published_prior_run_id = None
+        container.missing_day_0_employees = sorted(container.employees.keys())
         container.warnings.append(
             DataLoaderWarning(
                 code="HISTORICAL_REST_DATA_MISSING",
                 severity="WARNING",
                 message=(
                     f"Previous month ({prev_month_date.strftime('%Y-%m')}) roster is unpublished. "
-                    "Day 1 shift rest cannot be verified against Month M-1 Day 0."
+                    "Day 1 shift rest cannot be verified against Month M-1 Day 0; history was not fabricated."
                 ),
             )
         )
@@ -1027,7 +1061,7 @@ def load_v2_scheduling_data(
                 severity="INFO",
                 message=(
                     f"Previous month ({prev_month_date.strftime('%Y-%m')}) roster is unpublished. "
-                    "Boundary-week capacity evaluated over current month days only."
+                    "Boundary-week capacity and opening-week weekly-off compliance could not be verified across prior-month days."
                 ),
             )
         )

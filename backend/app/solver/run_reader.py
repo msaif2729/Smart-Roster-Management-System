@@ -33,6 +33,7 @@ from app.models.roster import (
 from app.models.scheduling import CoverageRequirement, ProcessWorkingRule, PublicHoliday
 from app.schemas.roster_schemas import (
     EmployeeWorkloadSummaryResponse,
+    HistoricalContextStatusResponse,
     MappedCoverageResultResponse,
     MappedReplacementOffResponse,
     MappedResultSummaryResponse,
@@ -40,6 +41,7 @@ from app.schemas.roster_schemas import (
     PersistedDayScheduleResponse,
     PersistedRosterAssignmentResponse,
     PersistedWeeklyOffLedgerResponse,
+    RosterPreferenceOutcomeResponse,
     RosterRunDetailResponse,
     RosterRunListItemResponse,
     RosterRunListResponse,
@@ -205,6 +207,7 @@ def list_roster_runs(
             RosterRunListItemResponse(
                 roster_run_id=rid_int,
                 roster_name=run.roster_name,
+                solver_engine=str(notes.get("solver_engine") or "v1"),
                 roster_month=run.roster_month,
                 year=run.roster_month.year,
                 month=run.roster_month.month,
@@ -665,6 +668,86 @@ def get_roster_run_detail(db: Session, roster_run_id: int) -> Optional[RosterRun
             if a.is_backup:
                 w.backup_allocation_count += 1
 
+    # Safely parse optional V2 preference outcomes and historical context status from notes
+    sched_status_by_ed = {(ds.employee_id, ds.work_date): ds for ds in mapped_schedules}
+    pref_outcomes_list: List[RosterPreferenceOutcomeResponse] = []
+    if isinstance(notes.get("v2_preference_outcomes"), list):
+        for item in notes["v2_preference_outcomes"]:
+            if not isinstance(item, dict):
+                continue
+            pid = str(item.get("preference_id") or "")
+            emp_id = str(item.get("employee_id") or "")
+            wd_raw = item.get("weekday")
+            wd_val = int(wd_raw) if wd_raw is not None else None
+            wt_val = int(item.get("weight", 1) or 1)
+            unsat_reasons = item.get("unsatisfied_reasons") if isinstance(item.get("unsatisfied_reasons"), dict) else {}
+
+            sat_dates_raw = item.get("satisfied_dates") if isinstance(item.get("satisfied_dates"), list) else []
+            miss_dates_raw = item.get("missed_dates") if isinstance(item.get("missed_dates"), list) else []
+            for d_str in sat_dates_raw:
+                try:
+                    td = date.fromisoformat(str(d_str))
+                except Exception:
+                    continue
+                ds_obj = sched_status_by_ed.get((emp_id, td))
+                st_str = ds_obj.status if ds_obj else "WEEKLY_OFF"
+                pref_outcomes_list.append(
+                    RosterPreferenceOutcomeResponse(
+                        preference_id=pid,
+                        employee_id=emp_id,
+                        preference_type="PREFERRED_OFF",
+                        target_date=td,
+                        weekday=wd_val,
+                        weight=wt_val,
+                        satisfied=True,
+                        actual_status=st_str,
+                        actual_shift_id=ds_obj.shift_id if ds_obj else None,
+                        message=f"Employee {emp_id} preferred off on {td} honored ({st_str}).",
+                        unsatisfied_reason=None,
+                    )
+                )
+            for d_str in miss_dates_raw:
+                try:
+                    td = date.fromisoformat(str(d_str))
+                except Exception:
+                    continue
+                ds_obj = sched_status_by_ed.get((emp_id, td))
+                st_str = ds_obj.status if ds_obj else None
+                reason_str = str(unsat_reasons.get(str(d_str)) or "")
+                pref_outcomes_list.append(
+                    RosterPreferenceOutcomeResponse(
+                        preference_id=pid,
+                        employee_id=emp_id,
+                        preference_type="PREFERRED_OFF",
+                        target_date=td,
+                        weekday=wd_val,
+                        weight=wt_val,
+                        satisfied=False,
+                        actual_status=st_str,
+                        actual_shift_id=ds_obj.shift_id if ds_obj else None,
+                        message=f"Employee {emp_id} preferred off on {td} unmet: {reason_str}",
+                        unsatisfied_reason=reason_str or None,
+                    )
+                )
+        pref_outcomes_list.sort(key=lambda p: (p.employee_id, p.target_date or date.min, p.preference_id))
+        for po in pref_outcomes_list:
+            w = workloads.get(po.employee_id)
+            if w is not None:
+                w.preferences_evaluated += 1
+                if po.satisfied:
+                    w.preferences_satisfied += 1
+                else:
+                    w.preferences_unmet += 1
+
+    hist_status_resp: Optional[HistoricalContextStatusResponse] = None
+    if isinstance(notes.get("historical_context_status"), dict):
+        try:
+            hist_status_resp = HistoricalContextStatusResponse.model_validate(
+                notes["historical_context_status"]
+            )
+        except Exception:
+            meta_warn = meta_warn or "Saved historical_context_status metadata in notes was malformed."
+
     # Safely parse optional structured sections from `roster_runs.notes`
     stage_results: List[StageExecutionResponse] = []
     if isinstance(notes.get("stage_results"), list):
@@ -807,6 +890,7 @@ def get_roster_run_detail(db: Session, roster_run_id: int) -> Optional[RosterRun
     return RosterRunDetailResponse(
         roster_run_id=int(run.roster_run_id),
         roster_name=run.roster_name,
+        solver_engine=str(notes.get("solver_engine") or "v1"),
         roster_month=run.roster_month,
         year=year,
         month=month,
@@ -848,6 +932,8 @@ def get_roster_run_detail(db: Session, roster_run_id: int) -> Optional[RosterRun
         diagnostic_shortages=diag_shortages,
         warnings=warn_list,
         preference_conflicts=pref_conflicts,
+        preference_outcomes=pref_outcomes_list,
+        historical_context_status=hist_status_resp,
         summary=summary,
     )
 

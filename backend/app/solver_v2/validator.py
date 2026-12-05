@@ -751,10 +751,16 @@ def _validate_weekly_offs_and_replacement_obligations(
     issues: List[ValidationIssue],
 ) -> None:
     expected_rollovers: Set[Tuple[str, date]] = set()
+    resolved_rep_dates_by_emp: Dict[str, Set[date]] = {}
+    for req in solve_result.replacement_off_requirements:
+        if req.status == "RESOLVED" and req.selected_replacement_date is not None:
+            resolved_rep_dates_by_emp.setdefault(req.employee_id, set()).add(req.selected_replacement_date)
+
     ordered_dates = sorted(data.dates)
 
     for emp_id in sorted(data.employees.keys()):
         fixed_dates: Set[date] = set()
+        emp_resolved_rep_dates = resolved_rep_dates_by_emp.get(emp_id, set())
         for d in ordered_dates:
             pol_d = _resolve_expected_policy_for_date(data, emp_id, d)
             ds = schedule_map.get((emp_id, d))
@@ -812,7 +818,7 @@ def _validate_weekly_offs_and_replacement_obligations(
                             employee_id=emp_id,
                             conflict_date=d,
                         )
-                elif ds.status == "WEEKLY_OFF":
+                elif ds.status == "WEEKLY_OFF" and d not in emp_resolved_rep_dates:
                     _add_issue(
                         issues,
                         code="UNEXPECTED_OFF_ON_FIXED_POLICY",
@@ -859,10 +865,11 @@ def _validate_weekly_offs_and_replacement_obligations(
                 1 for d in wdates if schedule_map.get((emp_id, d)) and schedule_map[(emp_id, d)].status == "WEEKLY_OFF"
             )
 
-            eff_max = max(fixed_unpreempted + prior_offs, max_allowed)
+            week_resolved = sum(1 for d in wdates if d in emp_resolved_rep_dates)
+            eff_max = max(fixed_unpreempted + prior_offs, max_allowed) + week_resolved
             if is_complete:
                 eff_min = min(max(0, min_req - fixed_preempted), fixed_unpreempted + prior_offs + flex_non_absent_count)
-                eff_max = max(eff_min, eff_max)
+                eff_max = max(eff_min, eff_max) + week_resolved
                 if actual_offs < eff_min:
                     _add_issue(
                         issues,
@@ -1068,15 +1075,47 @@ def validate_v2_roster_solution(
             data, schedule_map, asg_by_ed, solve_result, issues
         )
 
-    # Historical cold-start informational disclosures
+    # Historical cold-start & partial-boundary informational disclosures (zero fabrication)
+    historical_codes = {
+        "HISTORICAL_REST_DATA_MISSING",
+        "HISTORICAL_CAPACITY_DATA_MISSING",
+        "PARTIAL_HISTORICAL_REST_DATA_MISSING",
+        "PARTIAL_HISTORICAL_CAPACITY_DATA_MISSING",
+    }
     for w in data.warnings:
-        if w.code in {"HISTORICAL_REST_DATA_MISSING", "HISTORICAL_CAPACITY_DATA_MISSING"}:
+        if w.code in historical_codes:
             _add_issue(
                 issues,
                 code=w.code,
                 severity=w.severity,
                 category="HISTORICAL",
                 message=w.message,
+                is_blocking=False,
+            )
+
+    if (
+        data.dates
+        and data.start_date.weekday() > 0
+        and data.published_prior_run_id is not None
+        and not any(i.code in {"HISTORICAL_CAPACITY_DATA_MISSING", "PARTIAL_HISTORICAL_CAPACITY_DATA_MISSING"} for i in issues)
+    ):
+        missing_cap_emps = sorted(
+            eid for eid in data.employees
+            if not (prior_ctx.get(eid) and prior_ctx[eid].has_published_history)
+        )
+        if missing_cap_emps:
+            sample = ", ".join(missing_cap_emps[:5])
+            suffix = f" (+{len(missing_cap_emps) - 5} more)" if len(missing_cap_emps) > 5 else ""
+            _add_issue(
+                issues,
+                code="PARTIAL_HISTORICAL_CAPACITY_DATA_MISSING",
+                severity="WARNING",
+                category="HISTORICAL",
+                message=(
+                    f"Boundary-week prior-month history is unavailable for {len(missing_cap_emps)} active "
+                    f"employee(s) ({sample}{suffix}); opening-week capacity/weekly-off compliance could not "
+                    "be verified across prior-month days."
+                ),
                 is_blocking=False,
             )
 
@@ -1090,6 +1129,7 @@ def validate_v2_roster_solution(
             is_blocking=False,
         )
 
+    has_missing_history = any(i.code in historical_codes for i in issues)
     error_count = sum(1 for i in issues if i.is_blocking)
     warning_count = sum(1 for i in issues if not i.is_blocking and i.severity == "WARNING")
     info_count = sum(1 for i in issues if not i.is_blocking and i.severity == "INFO")
@@ -1103,6 +1143,13 @@ def validate_v2_roster_solution(
     elif solve_result.mode == "DIAGNOSTIC":
         val_status = "PASSED_WITH_WARNINGS"
         reason = "DIAGNOSTIC mode rosters are never publishable, even when zero shortages occur."
+    elif has_missing_history:
+        val_status = "PASSED_WITH_WARNINGS"
+        reason = (
+            "Independent V2 validation passed for current-month STRICT rules with boundary-check warnings "
+            "(previous-month history is missing or incomplete; Day 1 shift rest and opening boundary-week "
+            "capacity/weekly-offs could not be fully verified); eligible for publishing with warning."
+        )
     elif warning_count > 0:
         val_status = "PASSED_WITH_WARNINGS"
         reason = "Independent V2 validation passed for STRICT roster (with non-blocking warnings); eligible for publishing."

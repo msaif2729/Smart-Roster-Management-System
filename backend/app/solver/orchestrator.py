@@ -21,6 +21,7 @@ from app.models.roster import RosterReplacementOffObligation, RosterRun
 from app.schemas.roster_schemas import (
     RosterGenerationRequest,
     RosterGenerationResponse,
+    RosterPreferenceOutcomeResponse,
     ValidationIssueResponse,
 )
 from app.solver.boundary_context import load_published_prior_month_context
@@ -239,6 +240,7 @@ def generate_roster_workflow(
             known_employee_ids=set(scheduling_data.employees.keys()),
             known_brand_ids=set(scheduling_data.brands.keys()),
             known_process_ids=set(scheduling_data.processes.keys()),
+            solver_engine="v1",
         )
         err = PreSolverValidationError(pre_solver_result)
         setattr(err, "roster_run_id", int(failed_run.roster_run_id))
@@ -294,11 +296,13 @@ def generate_roster_workflow(
         pre_solver_result=pre_solver_result,
         model_config=model_config,
         prior_context=prior_context,
+        solver_engine="v1",
     )
 
     return RosterGenerationResponse(
         roster_run_id=int(persisted_run.roster_run_id),
         roster_name=persisted_run.roster_name,
+        solver_engine="v1",
         persisted=True,
         created_at=persisted_run.created_at,
         published_at=persisted_run.published_at,
@@ -343,6 +347,10 @@ def generate_roster_workflow(
         diagnostic_shortages=mapped.diagnostic_shortages,
         warnings=mapped.warnings,
         preference_conflicts=mapped.preference_conflicts,
+        preference_outcomes=[
+            RosterPreferenceOutcomeResponse.model_validate(po)
+            for po in mapped.preference_outcomes
+        ],
         summary=mapped.summary,
     )
 

@@ -618,6 +618,85 @@ def _build_workloads(
     return workloads
 
 
+def _build_historical_context_status(
+    data: V2SchedulingInputData,
+    validation_result: Optional[V2ValidationResult],
+    prior_month_context: Optional[Dict[str, PriorMonthEmployeeContext]],
+) -> Dict[str, Any]:
+    """Summarize whether previous-month boundary history was available and verified."""
+    ctx_map = prior_month_context or {}
+    emp_ids = set(data.employees.keys())
+    has_prior_run = data.published_prior_run_id is not None
+    hist_codes = {
+        i.code
+        for i in (validation_result.issues if validation_result is not None else [])
+        if i.code
+        in {
+            "HISTORICAL_REST_DATA_MISSING",
+            "HISTORICAL_CAPACITY_DATA_MISSING",
+            "PARTIAL_HISTORICAL_REST_DATA_MISSING",
+            "PARTIAL_HISTORICAL_CAPACITY_DATA_MISSING",
+        }
+    }
+    loader_codes = {
+        w.code
+        for w in data.warnings
+        if w.code in {"HISTORICAL_REST_DATA_MISSING", "HISTORICAL_CAPACITY_DATA_MISSING", "PARTIAL_HISTORICAL_REST_DATA_MISSING"}
+    }
+    all_missing_codes = hist_codes | loader_codes
+
+    unverified_checks: List[str] = []
+    if not has_prior_run or "HISTORICAL_REST_DATA_MISSING" in all_missing_codes or "PARTIAL_HISTORICAL_REST_DATA_MISSING" in all_missing_codes or data.missing_day_0_employees:
+        unverified_checks.append("DAY_1_SHIFT_REST")
+    if data.dates and data.start_date.weekday() > 0:
+        if (
+            not has_prior_run
+            or "HISTORICAL_CAPACITY_DATA_MISSING" in all_missing_codes
+            or "PARTIAL_HISTORICAL_CAPACITY_DATA_MISSING" in all_missing_codes
+            or any(not (ctx_map.get(eid) and ctx_map[eid].has_published_history) for eid in emp_ids)
+        ):
+            unverified_checks.extend(["BOUNDARY_WEEK_CAPACITY", "BOUNDARY_WEEK_WEEKLY_OFFS"])
+
+    if not has_prior_run:
+        with_hist = sum(1 for eid in emp_ids if ctx_map.get(eid) and ctx_map[eid].has_published_history)
+    else:
+        missing_set = set(data.missing_day_0_employees)
+        if data.dates and data.start_date.weekday() > 0:
+            missing_set |= {
+                eid for eid in emp_ids if not (ctx_map.get(eid) and ctx_map[eid].has_published_history)
+            }
+        with_hist = len(emp_ids - missing_set)
+    missing_hist = max(0, len(emp_ids) - with_hist)
+
+    fully_verified = bool(has_prior_run and not unverified_checks and missing_hist == 0)
+    if fully_verified:
+        summary = (
+            f"Verified previous-month history loaded from published run {data.published_prior_run_id}; "
+            "Day 1 shift rest and boundary-week checks verified."
+        )
+    elif has_prior_run:
+        summary = (
+            f"Published previous-month run {data.published_prior_run_id} loaded, but {missing_hist} active "
+            f"employee(s) lack complete boundary history; unverified checks: {', '.join(unverified_checks)}."
+        )
+    else:
+        summary = (
+            "No published previous-month roster found; history was not fabricated. "
+            f"Unverified boundary checks: {', '.join(unverified_checks) or 'DAY_1_SHIFT_REST'}."
+        )
+
+    return {
+        "has_published_prior_month": has_prior_run,
+        "prior_month": data.prior_month.isoformat() if data.prior_month else None,
+        "published_prior_run_id": data.published_prior_run_id,
+        "employees_with_history_count": with_hist,
+        "employees_missing_history_count": missing_hist,
+        "boundary_checks_fully_verified": fully_verified,
+        "unverified_checks": unverified_checks,
+        "summary": summary,
+    }
+
+
 def map_v2_roster_result(
     data: V2SchedulingInputData,
     solve_result: V2SolveResult,
@@ -799,5 +878,8 @@ def map_v2_roster_result(
     extra_notes = {
         "solve_calls": solve_result.solve_calls,
         "v2_preference_outcomes": pref_notes_rows,
+        "historical_context_status": _build_historical_context_status(
+            data, validation_result, prior_month_context
+        ),
     }
     return mapped, extra_notes

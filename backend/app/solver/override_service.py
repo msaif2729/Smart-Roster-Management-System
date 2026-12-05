@@ -616,12 +616,19 @@ def apply_roster_overrides(
     )
 
     notes, _ = _safe_parse_notes(run.notes)
+    is_v2_run = str(notes.get("solver_engine") or "v1") == "v2"
     region_code = str(notes.get("region_code") or "IN-MH")
     year = run.roster_month.year
     month = run.roster_month.month
 
-    data = load_scheduling_data(session=db, year=year, month=month, region_code=region_code)
-    employee_qualifications = _load_active_employee_qualifications(db)
+    if is_v2_run:
+        from app.solver_v2.data_loader import load_v2_scheduling_data
+
+        data = load_v2_scheduling_data(session=db, year=year, month=month, region_code=region_code)
+        employee_qualifications = data.employee_qualifications
+    else:
+        data = load_scheduling_data(session=db, year=year, month=month, region_code=region_code)
+        employee_qualifications = _load_active_employee_qualifications(db)
     model_config = _reconstruct_model_config(run.mode, notes)
     prior_context, saved_replacements = _reconstruct_prior_context_and_replacements(
         db=db,
@@ -1451,14 +1458,32 @@ def apply_roster_overrides(
         replacement_off_requirements=saved_replacements,
     )
 
-    # Step 6: Independent Roster Validation on full proposed roster
-    validation_result = validate_roster_solution(
-        data=data,
-        solve_result=proposed_solve_result,
-        model_config=model_config,
-        prior_month_context=prior_context,
-        employee_qualifications=employee_qualifications,
-    )
+    # Step 6: Independent Roster Validation on full proposed roster (dispatch by engine)
+    v2_extra_notes: Optional[Dict[str, Any]] = None
+    if is_v2_run:
+        from app.solver_v2.lifecycle import map_v2_candidate_result, validate_v2_candidate
+
+        validation_result, v2_solve_res = validate_v2_candidate(
+            data=data,
+            mode=run.mode,
+            notes=notes,
+            solver_status=run.solver_status or run.status,
+            objective_value=float(run.objective_value) if run.objective_value is not None else None,
+            runtime_seconds=float(run.solver_time_seconds or 0.0),
+            extracted_schedules=extracted_schedules,
+            extracted_assignments=extracted_assignments,
+            coverage_shortages=extracted_shortages if run.mode == "DIAGNOSTIC" else [],
+            replacement_off_requirements=saved_replacements,
+            prior_context=prior_context,
+        )
+    else:
+        validation_result = validate_roster_solution(
+            data=data,
+            solve_result=proposed_solve_result,
+            model_config=model_config,
+            prior_month_context=prior_context,
+            employee_qualifications=employee_qualifications,
+        )
 
     blocking_violations: List[Dict[str, Any]] = []
     if run.mode == "STRICT":
@@ -1467,7 +1492,7 @@ def apply_roster_overrides(
     else:
         # In DIAGNOSTIC mode, all non-shortage hard errors block edits, AND any newly created or worsened shortage blocks edits
         for i in validation_result.blocking_errors:
-            if i.code != "COVERAGE_UNDERSTAFFED":
+            if i.code not in {"COVERAGE_UNDERSTAFFED", "COVERAGE_SHORTAGE_HEADCOUNT"}:
                 blocking_violations.append(_issue_to_violation(i))
             elif i.brand_id and i.process_id and i.conflict_date:
                 bp_key = (i.brand_id, i.process_id, i.conflict_date)
@@ -1487,12 +1512,22 @@ def apply_roster_overrides(
         )
 
     # Step 7: Re-map conflicts, coverage, workloads, ledgers & publishability
-    mapped = map_roster_result(
-        data=data,
-        solve_result=proposed_solve_result,
-        validation_result=validation_result,
-        pre_solver_result=None,
-    )
+    if is_v2_run:
+        mapped, v2_extra_notes = map_v2_candidate_result(
+            data=data,
+            solve_result=v2_solve_res,
+            validation_result=validation_result,
+            prior_context=prior_context,
+            coverage_shortages=extracted_shortages if run.mode == "DIAGNOSTIC" else [],
+            notes=notes,
+        )
+    else:
+        mapped = map_roster_result(
+            data=data,
+            solve_result=proposed_solve_result,
+            validation_result=validation_result,
+            pre_solver_result=None,
+        )
 
     # Defense-in-depth publishability enforcement
     if run.mode == "DIAGNOSTIC":
@@ -1618,6 +1653,8 @@ def apply_roster_overrides(
                 "last_manual_edit_by": current_user.username,
             }
         )
+        if v2_extra_notes:
+            updated_notes.update(v2_extra_notes)
         if notes.get("approval_status") in {"PENDING_APPROVAL", "APPROVED"}:
             updated_notes["approval_status"] = "INVALIDATED"
             updated_notes["approval_invalidated_at"] = datetime.now(timezone.utc).isoformat()

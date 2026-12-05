@@ -235,6 +235,16 @@ def _verify_live_independent_validation_for_publish(
     notes: Dict[str, Any],
 ) -> Tuple[str, bool, bool, List[str]]:
     """Independently re-validate persisted schedules, assignments, and obligations right before publish."""
+    if str(notes.get("solver_engine") or "v1") == "v2":
+        from app.solver_v2.lifecycle import verify_v2_live_validation_for_publish
+
+        return verify_v2_live_validation_for_publish(
+            db=db,
+            run=run,
+            notes=notes,
+            reconstruct_prior_context_fn=_reconstruct_prior_context_and_replacements,
+        )
+
     region_code = str(notes.get("region_code") or "IN-MH")
     year = run.roster_month.year
     month = run.roster_month.month
@@ -690,6 +700,7 @@ def get_roster_approval_summary(
     return RosterApprovalSummaryResponse(
         roster_run_id=int(run.roster_run_id),
         roster_name=run.roster_name,
+        solver_engine=str(notes.get("solver_engine") or "v1"),
         roster_month=run.roster_month,
         year=run.roster_month.year,
         month=run.roster_month.month,
@@ -1190,6 +1201,7 @@ def publish_roster_run(
     return RosterPublishResponse(
         roster_run_id=int(run.roster_run_id),
         roster_name=run.roster_name,
+        solver_engine=str(notes.get("solver_engine") or "v1"),
         roster_month=run.roster_month,
         year=run.roster_month.year,
         month=run.roster_month.month,

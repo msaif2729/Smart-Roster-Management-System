@@ -18,13 +18,19 @@ Executes the complete V2 scheduling pipeline end-to-end:
 from __future__ import annotations
 
 from datetime import date, timedelta
-from typing import Any, Dict, Optional, Set
+import json
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.models.roster import RosterReplacementOffObligation, RosterRun
-from app.schemas.roster_schemas import RosterGenerationRequest, RosterGenerationResponse
+from app.schemas.roster_schemas import (
+    HistoricalContextStatusResponse,
+    RosterGenerationRequest,
+    RosterGenerationResponse,
+    RosterPreferenceOutcomeResponse,
+)
 from app.solver.boundary_context import load_published_prior_month_context
 from app.solver.model_builder import (
     PendingReplacementOffObligation,
@@ -51,6 +57,10 @@ def _convert_prior_month_context(
         return None
     converted: Dict[str, PriorMonthEmployeeContext] = {}
     for emp_id, ctx in request.prior_month_context.items():
+        if ctx.employee_id != emp_id:
+            raise ValueError(
+                f"prior_month_context key '{emp_id}' does not match employee_id '{ctx.employee_id}'."
+            )
         converted[emp_id] = PriorMonthEmployeeContext(
             employee_id=ctx.employee_id,
             carry_forward_sevenths=ctx.carry_forward_sevenths,
@@ -81,6 +91,7 @@ def _load_carried_pending_obligations(
     *,
     year: int,
     month: int,
+    region_code: str,
     active_employee_ids: Set[str],
     prior_context: Optional[Dict[str, PriorMonthEmployeeContext]],
 ) -> Optional[Dict[str, PriorMonthEmployeeContext]]:
@@ -88,9 +99,12 @@ def _load_carried_pending_obligations(
     rows = list(
         db.scalars(
             select(RosterReplacementOffObligation)
+            .join(RosterRun, RosterReplacementOffObligation.roster_run_id == RosterRun.roster_run_id)
+            .options(joinedload(RosterReplacementOffObligation.roster_run))
             .filter(
                 RosterReplacementOffObligation.status == "PENDING_MANAGER_SELECTION",
                 RosterReplacementOffObligation.holiday_date < month_start,
+                RosterRun.status.in_(("OPTIMAL", "FEASIBLE", "PUBLISHED")),
             )
             .order_by(RosterReplacementOffObligation.holiday_date.asc(), RosterReplacementOffObligation.obligation_id.asc())
         ).all()
@@ -99,13 +113,23 @@ def _load_carried_pending_obligations(
         return prior_context
 
     merged: Dict[str, PriorMonthEmployeeContext] = dict(prior_context) if prior_context else {}
-    seen: Set[tuple[str, date]] = set()
+    seen: Set[Tuple[str, date]] = set()
     for emp_id, ctx in merged.items():
         for ob in ctx.carried_pending_replacement_offs:
             seen.add((emp_id, ob.holiday_date))
 
     for row in rows:
         if row.employee_id not in active_employee_ids:
+            continue
+        run_region = "IN-MH"
+        if row.roster_run is not None and row.roster_run.notes:
+            try:
+                parsed = json.loads(row.roster_run.notes)
+                if isinstance(parsed, dict) and parsed.get("region_code"):
+                    run_region = str(parsed["region_code"])
+            except Exception:
+                pass
+        if run_region != region_code:
             continue
         key = (row.employee_id, row.holiday_date)
         if key in seen:
@@ -242,6 +266,7 @@ def generate_v2_roster_workflow(
         db=db,
         year=request.year,
         month=request.month,
+        region_code=request.region_code,
         active_employee_ids=set(scheduling_data.employees.keys()),
         prior_context=prior_context,
     )
@@ -302,9 +327,43 @@ def generate_v2_roster_workflow(
         allow_infeasible_audit=persist_infeasible_audit,
     )
 
+    reason_lookup: Dict[Tuple[str, Optional[date]], str] = {}
+    for item in extra_notes.get("v2_preference_outcomes", []):
+        if isinstance(item, dict):
+            pid = str(item.get("preference_id", ""))
+            for d_iso, rsn in (item.get("unsatisfied_reasons") or {}).items():
+                reason_lookup[(pid, date.fromisoformat(d_iso))] = str(rsn)
+
+    pref_responses: List[RosterPreferenceOutcomeResponse] = [
+        RosterPreferenceOutcomeResponse(
+            preference_id=po.preference_id,
+            employee_id=po.employee_id,
+            preference_type=po.preference_type,
+            target_date=po.target_date,
+            weekday=po.weekday,
+            preferred_shift_id=po.preferred_shift_id,
+            weight=po.weight,
+            satisfied=po.satisfied,
+            actual_status=po.actual_status,
+            actual_shift_id=po.actual_shift_id,
+            message=po.message,
+            unsatisfied_reason=(
+                reason_lookup.get((po.preference_id, po.target_date)) if not po.satisfied else None
+            ),
+        )
+        for po in mapped.preference_outcomes
+    ]
+    hist_status_raw = extra_notes.get("historical_context_status")
+    hist_status_resp = (
+        HistoricalContextStatusResponse.model_validate(hist_status_raw)
+        if isinstance(hist_status_raw, dict)
+        else None
+    )
+
     return RosterGenerationResponse(
         roster_run_id=int(persisted_run.roster_run_id),
         roster_name=persisted_run.roster_name,
+        solver_engine="v2",
         persisted=True,
         created_at=persisted_run.created_at,
         published_at=persisted_run.published_at,
@@ -345,5 +404,7 @@ def generate_v2_roster_workflow(
         diagnostic_shortages=mapped.diagnostic_shortages,
         warnings=mapped.warnings,
         preference_conflicts=mapped.preference_conflicts,
+        preference_outcomes=pref_responses,
+        historical_context_status=hist_status_resp,
         summary=mapped.summary,
     )

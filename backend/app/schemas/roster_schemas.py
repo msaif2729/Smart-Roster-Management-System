@@ -38,6 +38,10 @@ class PriorMonthEmployeeContextInput(BaseModel):
 class RosterGenerationRequest(BaseModel):
     """Input payload for POST /api/v1/rosters/generate."""
 
+    solver_engine: Literal["v1", "v2"] = Field(
+        default="v1",
+        description="Roster solver engine to run ('v1' default, or 'v2' simplified CP-SAT).",
+    )
     year: int = Field(..., ge=2000, le=2100, description="Target scheduling year (e.g., 2026).")
     month: int = Field(..., ge=1, le=12, description="Target scheduling month (1-12).")
     mode: Literal["STRICT", "DIAGNOSTIC"] = Field(
@@ -350,6 +354,40 @@ class MappedResultSummaryResponse(BaseModel):
     preferences_unmet: int
 
 
+class RosterPreferenceOutcomeResponse(BaseModel):
+    """Evaluated preference satisfaction detail (including unmet reason when available)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    preference_id: str
+    employee_id: str
+    preference_type: str = "PREFERRED_OFF"
+    target_date: Optional[date] = None
+    weekday: Optional[int] = None
+    preferred_shift_id: Optional[str] = None
+    weight: int = 1
+    satisfied: bool = True
+    actual_status: Optional[str] = None
+    actual_shift_id: Optional[str] = None
+    message: str = ""
+    unsatisfied_reason: Optional[str] = None
+
+
+class HistoricalContextStatusResponse(BaseModel):
+    """Visibility into whether previous-month boundary history was available and verified."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    has_published_prior_month: bool = False
+    prior_month: Optional[date] = None
+    published_prior_run_id: Optional[int] = None
+    employees_with_history_count: int = 0
+    employees_missing_history_count: int = 0
+    boundary_checks_fully_verified: bool = False
+    unverified_checks: List[str] = Field(default_factory=list)
+    summary: str = ""
+
+
 class RosterGenerationResponse(BaseModel):
     """Complete JSON response returned by POST /api/v1/rosters/generate (persisted run)."""
 
@@ -357,6 +395,7 @@ class RosterGenerationResponse(BaseModel):
 
     roster_run_id: int
     roster_name: str
+    solver_engine: str = "v1"
     persisted: bool = True
     created_at: datetime
     published_at: Optional[datetime] = None
@@ -408,6 +447,8 @@ class RosterGenerationResponse(BaseModel):
     diagnostic_shortages: List[MappedConflictResponse] = Field(default_factory=list)
     warnings: List[MappedConflictResponse] = Field(default_factory=list)
     preference_conflicts: List[MappedConflictResponse] = Field(default_factory=list)
+    preference_outcomes: List[RosterPreferenceOutcomeResponse] = Field(default_factory=list)
+    historical_context_status: Optional[HistoricalContextStatusResponse] = None
     summary: MappedResultSummaryResponse
 
 
@@ -480,6 +521,7 @@ class RosterRunListItemResponse(BaseModel):
 
     roster_run_id: int
     roster_name: str
+    solver_engine: str = "v1"
     roster_month: date
     year: int
     month: int
@@ -521,6 +563,7 @@ class RosterRunDetailResponse(BaseModel):
 
     roster_run_id: int
     roster_name: str
+    solver_engine: str = "v1"
     roster_month: date
     year: int
     month: int
@@ -568,6 +611,8 @@ class RosterRunDetailResponse(BaseModel):
     diagnostic_shortages: List[PersistedConflictResponse] = Field(default_factory=list)
     warnings: List[PersistedConflictResponse] = Field(default_factory=list)
     preference_conflicts: List[PersistedConflictResponse] = Field(default_factory=list)
+    preference_outcomes: List[RosterPreferenceOutcomeResponse] = Field(default_factory=list)
+    historical_context_status: Optional[HistoricalContextStatusResponse] = None
     summary: MappedResultSummaryResponse
 
 
@@ -792,6 +837,7 @@ class RosterApprovalSummaryResponse(BaseModel):
 
     roster_run_id: int
     roster_name: str
+    solver_engine: str = "v1"
     roster_month: date
     year: int
     month: int
@@ -829,6 +875,7 @@ class RosterPublishResponse(BaseModel):
 
     roster_run_id: int
     roster_name: str
+    solver_engine: str = "v1"
     roster_month: date
     year: int
     month: int
